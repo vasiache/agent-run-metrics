@@ -1,18 +1,23 @@
 #!/usr/bin/env node
-// push-metrics.mjs: realtime run metrics of a Claude Code session to PushGateway.
+// push-metrics.mjs: realtime run metrics of a Claude Code session to the metrics endpoint.
 //
 // Wired via Claude Code hooks (see settings.example.json): PostToolUse (throttled),
 // Stop (every turn end), SessionEnd (final push). Each invocation re-reads the whole
 // session transcript (JSONL) and pushes cumulative totals. Holds no state, safe on crashes.
 //
 // Configuration (environment; generic options shared with integrations/common):
-//   AGENT_METRICS_PUSHGATEWAY  http://host:9091   (required to deliver)
+//   AGENT_METRICS_ENDPOINTS  https://metrics.example.com/push   (required to deliver)
 //   AGENT_METRICS_JOB          job label, default "claude-code"
 //   AGENT_METRICS_RUNTIME      runtime label, default "claude-code"
 //   AGENT_METRICS_INSTANCE     instance label, default = hostname
 //   AGENT_METRICS_LABELS       extra labels "user=alice,task=PROJ-1"
 //   AGENT_METRICS_TOKEN        bearer token, sent as Authorization header
 //   AGENT_METRICS_TOKEN_FILE   raw token file, reread per push
+//   AGENT_METRICS_TOKEN_STORE  grant store (JSON with access_token/expires_at),
+//                              used when no explicit token is set; configured
+//                              together with AGENT_METRICS_TOKEN_REFRESH_COMMAND
+//   AGENT_METRICS_TOKEN_REFRESH_COMMAND  command line whose run refreshes the
+//                              grant store; resolved from PATH
 //   AGENT_METRICS_DEBUG        set to log push failures to stderr
 //
 // Offline check:  node push-metrics.mjs --self-test <transcript.jsonl>
@@ -25,8 +30,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createTokenProvider } from "../common/token-provider.mjs";
-import { createPushgatewayClient } from "../common/pushgateway.mjs";
-import { MetricsConfigurationError } from "../common/config.mjs";
+import { createMetricsPushClient } from "../common/metrics-endpoint.mjs";
+import { MetricsConfigurationError, resolveMetricsConfig } from "../common/config.mjs";
 import { lineDelta } from "../common/diff-lines.mjs";
 
 const PUSH_THROTTLE_MS = 15000;
@@ -218,7 +223,8 @@ function extraLabels() {
 // single configuration error instead).
 const RESERVED_LABELS = new Set([
   "runtime", "session", "project", "instance", "job",
-  "kind", "tool", "skill", "plugin", "agent",
+  "kind", "tool", "skill", "plugin", "agent", "decision",
+  "parent_session",
 ]);
 const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -232,6 +238,9 @@ function labelsFor(sessionID, transcriptPath, extra = extraLabels()) {
   labels.runtime = process.env.AGENT_METRICS_RUNTIME || "claude-code";
   labels.user = os.userInfo().username;
   if (sessionID) labels.session = String(sessionID); // full id, never truncated
+  // the session that owns the work: subagent runs are reported inside the
+  // session that spawned them, so the owner is the session itself
+  if (sessionID) labels.parent_session = String(sessionID);
   const project = projectFromTranscript(transcriptPath);
   if (project) labels.project = project;
   return labels;
@@ -342,18 +351,29 @@ function render(acc, labels, subagents = []) {
 }
 
 // token: AGENT_METRICS_TOKEN wins, then AGENT_METRICS_TOKEN_FILE (reread per
-// push, so rotation applies to the next hook invocation). No implicit vendor
-// grant discovery: an explicitly configured file that fails fails the push.
-const tokenProvider = createTokenProvider({
-  token: process.env.AGENT_METRICS_TOKEN,
-  tokenFile: process.env.AGENT_METRICS_TOKEN_FILE,
-});
+// push, so rotation applies to the next hook invocation), then the grant store
+// AGENT_METRICS_TOKEN_STORE (reread per push; a stale grant gets one silent
+// refresh through AGENT_METRICS_TOKEN_REFRESH_COMMAND). The store and the
+// refresh command are configured together, through the shared configuration
+// loader, with no defaults. An explicitly configured token file that fails
+// fails the push; a missing grant degrades to a silent skip.
+let tokenProvider = async () => null;
+
+function configureTokenProvider() {
+  const metricsConfig = resolveMetricsConfig({ options: {}, env: process.env, runtime: "claude-code" });
+  tokenProvider = createTokenProvider({
+    token: metricsConfig.token,
+    tokenFile: metricsConfig.tokenFile,
+    tokenStore: metricsConfig.tokenStore,
+    tokenRefreshCommand: metricsConfig.tokenRefreshCommand,
+  });
+}
 
 async function push(body, labels) {
-  const endpoint = process.env.AGENT_METRICS_PUSHGATEWAY;
+  const endpoint = process.env.AGENT_METRICS_ENDPOINTS;
   if (!endpoint) return false;
   const debug = !!process.env.AGENT_METRICS_DEBUG;
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config: {
       enabled: true,
       endpoint,
@@ -420,6 +440,12 @@ async function main() {
     process.stdout.write(render(await aggregate(transcript), labels,
                                 await aggregateSubagents(transcript)));
     return;
+  }
+  try {
+    configureTokenProvider();
+  } catch (error) {
+    if (process.env.AGENT_METRICS_DEBUG) console.error(`agent-metrics: ${error.message}, push disabled`);
+    return; // misconfiguration disables delivery; the agent keeps working
   }
   const event = input.hook_event_name || process.env.AGENT_METRICS_HOOK_EVENT || "";
   if (event === "PostToolUse" && (await throttled(input.session_id))) return;

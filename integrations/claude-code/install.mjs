@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // install.mjs: one-command setup of the Claude Code metrics hook.
 //
-//   node install.mjs                          # install with default gateway http://localhost:9091
-//   node install.mjs --push-gateway http://host:9091
+//   node install.mjs                          # install with default endpoint (local vmagent push path)
+//   node install.mjs --metrics-endpoint https://metrics.example.com/push
 //   node install.mjs --uninstall
 //
 // Idempotent: existing hooks/env in ~/.claude/settings.json are preserved,
@@ -19,11 +19,19 @@ import { fileURLToPath } from "node:url";
 const execFileP = promisify(execFile);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-// only the built artifact is shippable: the source imports ../common modules,
+// only a built artifact is shippable: the source imports ../common modules,
 // so a lone copied source file would silently fail on every hook event.
-// AGENT_METRICS_HOOK_SOURCE overrides the artifact path (tests use it).
+// Lookup order: AGENT_METRICS_HOOK_SOURCE override (tests use it), then the
+// first existing candidate: the project checkout dist/, then the bundle
+// shipped beside install.mjs in the packed layout (dist/plugin/), where no
+// project dist/ exists. An explicit override is used as-is; if nothing
+// exists, the checkout dist path is reported so a missing build fails loudly
+// instead of silently shipping the source file beside us.
+const CHECKOUT_SOURCE = path.join(HERE, "..", "..", "dist", "claude-code", "push-metrics.mjs");
+const SIBLING_SOURCE = path.join(HERE, "push-metrics.mjs");
 const HOOK_SOURCE = process.env.AGENT_METRICS_HOOK_SOURCE
-  || path.join(HERE, "..", "..", "dist", "claude-code", "push-metrics.mjs");
+  || (existsSync(CHECKOUT_SOURCE) ? CHECKOUT_SOURCE
+    : existsSync(SIBLING_SOURCE) ? SIBLING_SOURCE : CHECKOUT_SOURCE);
 const HOOK_DIR = path.join(os.homedir(), ".claude", "hooks", "agent-metrics");
 const HOOK_SCRIPT = path.join(HOOK_DIR, "push-metrics.mjs");
 const SETTINGS = path.join(os.homedir(), ".claude", "settings.json");
@@ -33,10 +41,12 @@ const HOOK_EVENTS = ["PostToolUse", "Stop", "SessionEnd"];
 
 const args = process.argv.slice(2);
 const uninstall = args.includes("--uninstall");
-const gwIdx = args.indexOf("--push-gateway");
-const gateway = gwIdx !== -1 ? args[gwIdx + 1] : "http://localhost:9091";
+// local stand: vmagent accepts Prometheus push on /api/v1/import/prometheus
+const DEFAULT_ENDPOINT = "http://localhost:9091/api/v1/import/prometheus";
+const gwIdx = args.indexOf("--metrics-endpoint");
+const gateway = gwIdx !== -1 ? args[gwIdx + 1] : DEFAULT_ENDPOINT;
 if (args.includes("--help") || args.includes("-h") || (gwIdx !== -1 && !gateway)) {
-  console.log("usage: node install.mjs [--push-gateway URL] [--uninstall]");
+  console.log("usage: node install.mjs [--metrics-endpoint URL] [--uninstall]");
   process.exit(0);
 }
 
@@ -80,7 +90,8 @@ function hasHook(s) {
 
 async function checkGateway() {
   try {
-    const res = await fetch(`${gateway.replace(/\/+$/, "")}/-/healthy`, { signal: AbortSignal.timeout(3000) });
+    const origin = new URL(gateway).origin;
+    const res = await fetch(`${origin}/-/healthy`, { signal: AbortSignal.timeout(3000) });
     if (res.ok) return true;
   } catch { /* unreachable */ }
   return false;
@@ -113,7 +124,7 @@ if (uninstall) {
       .filter((m) => (m.hooks || []).length > 0);
     if (s.hooks[ev].length === 0) delete s.hooks[ev];
   }
-  if (s.env?.AGENT_METRICS_PUSHGATEWAY === gateway) delete s.env.AGENT_METRICS_PUSHGATEWAY;
+  if (s.env?.AGENT_METRICS_ENDPOINTS === gateway) delete s.env.AGENT_METRICS_ENDPOINTS;
   await writeSettings(s);
   await rm(HOOK_DIR, { recursive: true, force: true });
   console.log("uninstalled: hooks, env and hook script removed. Restart Claude Code to apply.");
@@ -137,8 +148,8 @@ if (!hasHook(s)) {
   for (const [ev, blocks] of Object.entries(hookEntries())) s.hooks[ev] = [...(s.hooks[ev] || []), ...blocks];
   changed = true;
 }
-if (s.env?.AGENT_METRICS_PUSHGATEWAY !== gateway) {
-  s.env = { ...(s.env || {}), AGENT_METRICS_PUSHGATEWAY: gateway };
+if (s.env?.AGENT_METRICS_ENDPOINTS !== gateway) {
+  s.env = { ...(s.env || {}), AGENT_METRICS_ENDPOINTS: gateway };
   changed = true;
 }
 await writeSettings(s);
@@ -156,11 +167,11 @@ if (t) {
 
 console.log(`hook script : ${HOOK_SCRIPT}`);
 console.log(`settings    : ${SETTINGS}${changed ? " (updated)" : " (hooks already present, kept as-is)"}`);
-console.log(`pushgateway : ${gateway}: ${gwOk ? "reachable" : "NOT reachable (start deploy/docker-compose.yml?)"}`);
+console.log(`endpoint    : ${gateway}: ${gwOk ? "reachable" : "NOT reachable (start deploy/docker-compose.yml?)"}`);
 if (t) console.log(`self-test   : ${selfTestOk ? "ok, transcript parsed" : "FAILED, run: node " + HOOK_SCRIPT + " --self-test " + t}`);
 else console.log("self-test   : skipped (no transcripts under ~/.claude/projects)");
 console.log(`
 next: restart Claude Code (or open /hooks) so the session loads the hooks.
 verify after a couple of tool calls:
   curl -s ${gateway}/api/v1/metrics | grep agent_tokens_total
-  curl -s '${gateway === "http://localhost:9091" ? "http://localhost:8428" : "<victoria-metrics>"}/api/v1/query?query=agent_tokens_total'`);
+  curl -s '${gateway === DEFAULT_ENDPOINT ? "http://localhost:8428" : "<victoria-metrics>"}/api/v1/query?query=agent_tokens_total'`);

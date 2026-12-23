@@ -2,11 +2,11 @@
 
 How to integrate `agent-run-metrics` into a new AI coding agent host. The
 project supports two adapter styles; every adapter delegates behavior to the
-host-neutral core in `integrations/common/` and proves itself with the
-matching contract suite. This document is the implementation checklist for
-future runtimes — there are no scaffolded entrypoints for hosts that are not
-implemented yet. DeepSeekCode, KiloCode, QwenCode and the next-generation
-OpenCode plugin API are explicitly outside the current phase.
+host-neutral core in `integrations/common/` and is checked by the matching
+contract suite in `contract-tests/`. This document is the implementation
+checklist for future runtimes — there are no scaffolded entrypoints for hosts
+that are not implemented yet. DeepSeekCode, KiloCode, QwenCode and the
+next-generation OpenCode plugin API are explicitly outside the current phase.
 
 ## Style 1: Event-driven hosts
 
@@ -29,8 +29,8 @@ The adapter owns only event normalization:
 // lifecycle (delivery trigger only; core owns throttling)
 adapter calls flush({ project, sessionID }) on session idle/end
 ```
-Every family degrades gracefully: an adapter whose host cannot provide an
-event simply never emits it; the core renders only non-empty families.
+A family the host cannot supply stays empty: the adapter emits no event for
+it, and the core renders only the families that have at least one series.
 
 Requirements:
 
@@ -47,7 +47,8 @@ Requirements:
 - The adapter accepts explicit options first, then `AGENT_METRICS_*`
   environment variables (`integrations/common/config.mjs`). Reserved label
   names (`runtime`, `session`, `project`, `instance`, `job`, `kind`, `tool`,
-  `skill`, `plugin`, `agent`, `decision`) are rejected in custom `labels`.
+  `skill`, `plugin`, `agent`, `decision`, `parent_session`) are rejected in
+  custom `labels`.
 - The adapter exposes a `dispose` hook delegating to core `dispose()`.
 
 Contract suite: `contract-tests/event-adapter.suite.mjs`
@@ -64,7 +65,7 @@ The adapter owns transcript aggregation and reuses the core for everything
 else:
 
 - `createTokenProvider` (direct token, then raw token file reread per push),
-- `createPushgatewayClient` (bounded native fetch, bearer header,
+- `createMetricsPushClient` (bounded native fetch, bearer header,
   2xx-or-false delivery),
 - label escaping rules and the shared metric naming vocabulary.
 
@@ -75,7 +76,7 @@ Requirements:
 - No host-side credential discovery: only `AGENT_METRICS_TOKEN` /
   `AGENT_METRICS_TOKEN_FILE`. An explicitly configured token file that is
   missing, empty, or unreadable fails that push.
-- Without `AGENT_METRICS_PUSHGATEWAY` the hook exits cleanly and performs
+- Without `AGENT_METRICS_ENDPOINTS` the hook exits cleanly and performs
   no network I/O.
 - Monitoring stays fail-open: a push failure never fails the agent work.
 
@@ -97,14 +98,14 @@ Before starting an adapter for a new runtime, confirm the host can provide:
 | Plugin `dispose`/shutdown hook | required | process exit |
 | Long-lived background timers/network | required | not required |
 
-If usage totals or tool completions are unavailable, metrics cannot be
-reproduced faithfully — a wrapper, proxy, or upstream change is required
-before an adapter makes sense.
+If usage totals or tool completions are unavailable, the adapter cannot emit
+the token and tool families at all; a wrapper, proxy, or upstream change is
+required before an adapter makes sense.
 
 ## Configuration contract (shared)
 
 Options: `endpoint`, `job`, `runtime`, `instance`, `labels`, `token`,
-`tokenFile`, `debug`. Environment: `AGENT_METRICS_PUSHGATEWAY`,
+`tokenFile`, `debug`. Environment: `AGENT_METRICS_ENDPOINTS`,
 `AGENT_METRICS_JOB`, `AGENT_METRICS_RUNTIME`, `AGENT_METRICS_INSTANCE`,
 `AGENT_METRICS_LABELS`, `AGENT_METRICS_TOKEN`, `AGENT_METRICS_TOKEN_FILE`,
 `AGENT_METRICS_DEBUG`. Explicit options win over environment. No vendor

@@ -25,7 +25,7 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "query": "label_values(agent_tokens_total, runtime)",
+        "query": "label_values({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\"}, runtime)",
         "refresh": 2,
         "includeAll": true,
         "multi": true
@@ -38,7 +38,7 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "query": "label_values(agent_tokens_total, user)",
+        "query": "label_values({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\"}, user)",
         "refresh": 2,
         "includeAll": true,
         "multi": true
@@ -51,7 +51,7 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "query": "label_values(agent_tokens_total, project)",
+        "query": "label_values({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\"}, project)",
         "refresh": 2,
         "includeAll": true,
         "multi": true
@@ -103,10 +103,25 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "query": "label_values(agent_tokens_total, session)",
+        "query": "label_values({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\"}, session)",
         "refresh": 2,
         "includeAll": true,
-        "multi": true
+        "multi": true,
+        "allValue": ".*"
+      },
+      {
+        "name": "parent_session",
+        "label": "Owner session",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\"}, parent_session)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*"
       }
     ]
   },
@@ -127,17 +142,17 @@
       },
       "targets": [
         {
-          "expr": "sum(agent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\"}[$__interval])",
+          "expr": "sum({__name__=~\"agent_tokens_total|agent_subagent_tokens_total\",runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\"}[$__interval])",
           "refId": "A"
         }
       ],
-      "description": "Sum of all tokens (input, output, cache reads and writes) across the selected sessions, cumulative since each session started. Usually dominated by cache_read, which is normal: every turn re-reads the prompt from cache. Use it for volume, not cost."
+      "description": "Sum of all tokens (input, output, cache reads and writes) across main sessions and subagents, cumulative since each session started. Usually dominated by cache_read, which is normal: every turn re-reads the prompt from cache. Use it for volume, not cost."
     },
     {
       "id": 2,
       "type": "stat",
       "title": "Cost total",
-      "description": "Money spent per the report analyzers (session_timeline.py / run_timeline.py with --push-gateway). OpenCode reports carry cost directly; Claude Code transcripts have no prices yet, so this stat only moves when OpenCode sessions are analyzed. Reset the time range to see what a period cost.",
+      "description": "Money spent per the report analyzers (session_timeline.py / run_timeline.py with --metrics-endpoint). OpenCode reports carry cost directly; Claude Code transcripts have no prices yet, so this stat only moves when OpenCode sessions are analyzed. Reset the time range to see what a period cost.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -360,7 +375,7 @@
       "id": 10,
       "type": "stat",
       "title": "Active sessions (5 min)",
-      "description": "Session groups that pushed within the last 5 minutes: parallel sessions on this host, counted separately. A number that stays high while you are not working means a hook is still pushing somewhere (a stuck process or another machine with the same instance label).",
+      "description": "Session groups whose agent_tokens_total series was seen in the last 5 minutes (series liveness at the receiving vmagent): parallel sessions on this host, counted separately. A number that stays high while you are not working means a hook is still pushing somewhere (a stuck process or another machine with the same instance label).",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -373,7 +388,7 @@
       },
       "targets": [
         {
-          "expr": "count(push_time_seconds{} > (time() - 300))",
+          "expr": "count(count_over_time(agent_tokens_total[5m]) > 0)",
           "refId": "A"
         }
       ],
@@ -387,8 +402,8 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Sessions over period (main vs subagents)",
-      "description": "Token spend per session over the selected period. Subagent runs carry the parent session label, so each session's total already includes its subagents (separate series).",
+      "title": "Sessions over period (main session)",
+      "description": "Token spend of main sessions over the selected period, grouped by the owning session (parent_session). Subagent spend of the same owner is in the next panel.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -397,18 +412,62 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 28
       },
       "targets": [
         {
           "refId": "A",
-          "legendFormat": "main {{session}}",
-          "expr": "sum by (session) (increase(agent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\",session=~\"$session\"}[$__interval]))"
+          "legendFormat": "{{parent_session}}",
+          "expr": "sum by (parent_session) (increase(agent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\",session=~\"$session\",parent_session=~\"$parent_session\"}[$__interval]))"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal"
+            }
+          }
         },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "sum"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Sessions over period (subagents)",
+      "description": "Token spend of subagent runs over the selected period, grouped by the session that owns the work (parent_session). Every subagent of an owner lands in that owner row.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "targets": [
         {
-          "refId": "B",
-          "legendFormat": "sub {{session}}",
-          "expr": "sum by (session) (increase(agent_subagent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\",session=~\"$session\"}[$__interval]))"
+          "refId": "A",
+          "legendFormat": "{{parent_session}}",
+          "expr": "sum by (parent_session) (increase(agent_subagent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\",session=~\"$session\",parent_session=~\"$parent_session\"}[$__interval]))"
         }
       ],
       "fieldConfig": {
@@ -450,14 +509,14 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 24
+        "x": 0,
+        "y": 36
       },
       "targets": [
         {
           "refId": "A",
           "legendFormat": "{{agent}}",
-          "expr": "sum by (agent) (increase(agent_subagent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\"}[$__interval]))"
+          "expr": "sum by (agent) (increase(agent_subagent_tokens_total{runtime=~\"$runtime\",user=~\"$user\",project=~\"$project\",session=~\"$session\",parent_session=~\"$parent_session\"}[$__interval]))"
         }
       ],
       "fieldConfig": {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildPushgatewayUrl, createPushgatewayClient } from "../integrations/common/pushgateway.mjs";
+import { buildMetricsPushUrl, createMetricsPushClient } from "../integrations/common/metrics-endpoint.mjs";
 
 const endpoint = "https://gateway.example/push";
 const config = {
@@ -20,8 +20,8 @@ function jwt(payload) {
   return `x.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.y`;
 }
 
-test("pushgateway URL encodes job instance and labels", () => {
-  const url = buildPushgatewayUrl({
+test("metrics endpoint URL encodes job instance and labels", () => {
+  const url = buildMetricsPushUrl({
     endpoint,
     job: "job a/b",
     instance: "host a/b",
@@ -33,8 +33,8 @@ test("pushgateway URL encodes job instance and labels", () => {
   );
 });
 
-test("pushgateway URL uses the endpoint verbatim", () => {
-  const url = buildPushgatewayUrl({
+test("metrics endpoint URL uses the endpoint verbatim", () => {
+  const url = buildMetricsPushUrl({
     endpoint: "https://gateway.example/push/tenant-a",
     job: "job",
     instance: "host",
@@ -43,8 +43,8 @@ test("pushgateway URL uses the endpoint verbatim", () => {
   assert.equal(url, "https://gateway.example/push/tenant-a/metrics/job/job/instance/host");
 });
 
-test("pushgateway URL does not substitute tenant placeholders and ignores tokens", () => {
-  const url = buildPushgatewayUrl({
+test("metrics endpoint URL does not substitute tenant placeholders and ignores tokens", () => {
+  const url = buildMetricsPushUrl({
     endpoint: "https://gateway.example/push/<tenant>",
     job: "job",
     instance: "host",
@@ -54,9 +54,9 @@ test("pushgateway URL does not substitute tenant placeholders and ignores tokens
   assert.equal(url, "https://gateway.example/push/<tenant>/metrics/job/job/instance/host");
 });
 
-test("pushgateway delivery sends body and bearer token", async () => {
+test("metrics endpoint delivery sends body and bearer token", async () => {
   const calls = [];
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config,
     tokenProvider: async () => "raw-token",
     fetchImpl: async (url, options) => {
@@ -74,10 +74,10 @@ test("pushgateway delivery sends body and bearer token", async () => {
   assert.equal(calls[0].options.body, "metric 1\n");
 });
 
-test("pushgateway delivery rereads rotated credentials", async () => {
+test("metrics endpoint delivery rereads rotated credentials", async () => {
   const tokens = ["first", "second"];
   const authorization = [];
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config,
     tokenProvider: async () => tokens.shift(),
     fetchImpl: async (_url, options) => {
@@ -91,12 +91,12 @@ test("pushgateway delivery rereads rotated credentials", async () => {
   assert.deepEqual(authorization, ["Bearer first", "Bearer second"]);
 });
 
-test("pushgateway delivery returns false for HTTP and network failures", async () => {
+test("metrics endpoint delivery returns false for HTTP and network failures", async () => {
   for (const fetchImpl of [
     async () => ({ ok: false, status: 401 }),
     async () => { throw new Error("offline"); },
   ]) {
-    const client = createPushgatewayClient({
+    const client = createMetricsPushClient({
       config,
       tokenProvider: async () => null,
       fetchImpl,
@@ -106,13 +106,13 @@ test("pushgateway delivery returns false for HTTP and network failures", async (
   }
 });
 
-test("pushgateway delivery aborts slow requests", async () => {
+test("metrics endpoint delivery aborts slow requests", async () => {
   let observedSignal;
   // AbortSignal.timeout arms an unref'd timer; keep the loop alive while the
   // push is pending or the test runner drains first and cancels the file
   const keepAlive = setInterval(() => {}, 1000);
   try {
-    const client = createPushgatewayClient({
+    const client = createMetricsPushClient({
       config,
       tokenProvider: async () => null,
       timeoutMs: 5,
@@ -132,10 +132,10 @@ test("pushgateway delivery aborts slow requests", async () => {
   }
 });
 
-test("pushgateway disabled config performs no token or network I/O", async () => {
+test("metrics endpoint disabled config performs no token or network I/O", async () => {
   let reads = 0;
   let requests = 0;
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config: { ...config, enabled: false, endpoint: null },
     tokenProvider: async () => { reads++; return "secret"; },
     fetchImpl: async () => { requests++; return { ok: true, status: 200 }; },
@@ -146,9 +146,9 @@ test("pushgateway disabled config performs no token or network I/O", async () =>
   assert.equal(requests, 0);
 });
 
-test("pushgateway debug logs never expose credentials", async () => {
+test("metrics endpoint debug logs never expose credentials", async () => {
   const messages = [];
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config,
     tokenProvider: async () => { throw new Error("super-secret-token"); },
     fetchImpl: async () => ({ ok: true, status: 200 }),

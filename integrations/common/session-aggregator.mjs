@@ -55,8 +55,11 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
         key,
         sessionLabel: String(event.sessionID),
         projectLabel: event.project.label || event.project.key,
+        parentSessionID: undefined,
+        agentName: undefined,
         tokens: {},
         tools: {},
+        skills: {},
         toolDurationMs: {},
         edits: { added: 0, deleted: 0 },
         permissions: {},
@@ -72,15 +75,42 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
     return state;
   }
 
+  // Session identity of a subagent: the parent session owns the work, the
+  // agent name says who did it. Both may arrive after the first event of the
+  // session, so a change bumps the revision and the series is pushed again
+  // with the labels it now knows.
+  function applySessionMeta(state, event) {
+    let changed = false;
+    if (event.parentSessionID && state.parentSessionID !== event.parentSessionID) {
+      state.parentSessionID = String(event.parentSessionID);
+      changed = true;
+    }
+    if (event.agentName && state.agentName !== event.agentName) {
+      state.agentName = String(event.agentName);
+      changed = true;
+    }
+    if (changed) bumpRevision(state.key);
+  }
+
   function apply(event) {
     if (!event?.project?.key || !event?.sessionID) return;
     if (event.type === "session.idle") return; // delivery concern, not aggregation
     const key = sessionKey(event.project.key, event.sessionID);
 
+    if (event.type === "session.meta") {
+      const state = ensureState(event, key);
+      applySessionMeta(state, event);
+      return;
+    }
+
     if (event.type === "tool.finished") {
       if (!event.tool) return;
       const state = ensureState(event, key);
+      applySessionMeta(state, event);
       state.tools[event.tool] = (state.tools[event.tool] || 0) + 1;
+      if (event.skill) {
+        state.skills[event.skill] = (state.skills[event.skill] || 0) + 1;
+      }
       if (typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs > 0) {
         state.toolDurationMs[event.tool] = (state.toolDurationMs[event.tool] || 0) + event.durationMs;
       }
@@ -94,6 +124,7 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
       const deleted = typeof event.deleted === "number" && Number.isFinite(event.deleted) && event.deleted > 0 ? event.deleted : 0;
       if (!added && !deleted) return;
       const state = ensureState(event, key);
+      applySessionMeta(state, event);
       state.edits.added += added;
       state.edits.deleted += deleted;
       bumpRevision(key);
@@ -103,6 +134,7 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
     if (event.type === "permission.decided") {
       if (event.decision !== "allow" && event.decision !== "deny") return;
       const state = ensureState(event, key);
+      applySessionMeta(state, event);
       state.permissions[event.decision] = (state.permissions[event.decision] || 0) + 1;
       bumpRevision(key);
       return;
@@ -110,6 +142,7 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
 
     if (event.type !== "message.usage" || !event.messageID) return;
     const state = ensureState(event, key);
+    applySessionMeta(state, event);
     const total = usageTotal(event.usage);
     const seen = state.messages.get(event.messageID) || ZERO_USAGE;
     let changed = false;
@@ -152,10 +185,13 @@ export function createSessionAggregator({ maxSessions = 1000, maxMessages = 1000
     return {
       tokens: { ...state.tokens },
       tools: { ...state.tools },
+      skills: { ...state.skills },
       toolDurationMs: { ...state.toolDurationMs },
       edits: { ...state.edits },
       permissions: { ...state.permissions },
       contextMax: state.contextMax,
+      parentSessionID: state.parentSessionID,
+      agentName: state.agentName,
       durationSeconds: Math.max(0, Math.round((now - state.startedAt) / 1000)),
     };
   }

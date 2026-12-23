@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -53,7 +53,7 @@ test("claude installer copies the built artifact and stays idempotent", async ()
     assert.deepEqual(afterSecond, afterFirst); // no duplicates on re-run
 
     const settings = JSON.parse(await readFile(settingsPath(home), "utf8"));
-    assert.equal(settings.env.AGENT_METRICS_PUSHGATEWAY, "http://localhost:9091");
+    assert.equal(settings.env.AGENT_METRICS_ENDPOINTS, "http://localhost:9091/api/v1/import/prometheus");
 
     const uninstall = await runInstall(home, ["--uninstall"]);
     assert.equal(uninstall.code, 0, uninstall.stderr);
@@ -67,7 +67,7 @@ test("claude installer health check uses bounded native fetch and never blocks i
   const home = await mkdtemp(path.join(tmpdir(), "arm-install-health-"));
   try {
     // gateway unreachable on this port; install must still succeed
-    const result = await runInstall(home, ["--push-gateway", "http://127.0.0.1:1"]);
+    const result = await runInstall(home, ["--metrics-endpoint", "http://127.0.0.1:1"]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /NOT reachable/);
     const source = await readFile(INSTALL, "utf8");
@@ -75,6 +75,41 @@ test("claude installer health check uses bounded native fetch and never blocks i
     assert.match(source, /AbortSignal\.timeout/);
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("claude installer in the packed layout finds the hook beside itself", async () => {
+  // the distributable ships install.mjs next to push-metrics.mjs, with no
+  // project dist/ tree around; the installer must fall back to the sibling
+  const home = await mkdtemp(path.join(tmpdir(), "arm-install-layout-"));
+  const layout = await mkdtemp(path.join(tmpdir(), "arm-layout-"));
+  try {
+    const dir = path.join(layout, "claude-code");
+    await mkdir(dir, { recursive: true });
+    await copyFile(path.resolve("integrations/claude-code/install.mjs"), path.join(dir, "install.mjs"));
+    await copyFile(path.resolve("dist/claude-code/push-metrics.mjs"), path.join(dir, "push-metrics.mjs"));
+
+    const child = spawn(process.execPath, [path.join(dir, "install.mjs")], {
+      env: { ...process.env, HOME: home, AGENT_METRICS_HOOK_SOURCE: "" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const code = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    assert.equal(code, 0, stderr);
+
+    const hookScript = path.join(home, ".claude", "hooks", "agent-metrics", "push-metrics.mjs");
+    assert.equal(
+      await readFile(hookScript, "utf8"),
+      await readFile(path.join(dir, "push-metrics.mjs"), "utf8"),
+      "installer must ship the sibling bundle from the layout",
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(layout, { recursive: true, force: true });
   }
 });
 

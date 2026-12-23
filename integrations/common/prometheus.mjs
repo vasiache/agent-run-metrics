@@ -9,22 +9,30 @@ export function renderPrometheus({
   labels = {},
   tokens = {},
   tools = {},
+  skills = {},
   toolDurationMs = {},
   edits = {},
   permissions = {},
   contextMax = 0,
   durationSeconds = 0,
+  subagent = undefined,
 }) {
   const labelStr = Object.entries(labels).map(([k, v]) => `${esc(k)}="${esc(v)}"`).join(",");
   const withLabels = (extra) => `{${labelStr ? labelStr + "," : ""}${extra}}`;
   const bare = labelStr ? `{${labelStr}}` : "";
   const lines = [];
 
+  // A subagent session reports its tokens in the subagent family: the
+  // session itself is not a main session, and every runtime must name the
+  // same metrics for one dashboard to read both.
+  const tokenFamily = subagent?.agent ? "agent_subagent_tokens_total" : "agent_tokens_total";
+  const tokenLabels = subagent?.agent ? `agent="${esc(subagent.agent)}",` : "";
+
   const tokenEntries = Object.entries(tokens);
   if (tokenEntries.length) {
-    lines.push("# TYPE agent_tokens_total counter");
+    lines.push(`# TYPE ${tokenFamily} counter`);
     for (const [kind, value] of tokenEntries) {
-      lines.push(`agent_tokens_total${withLabels(`kind="${esc(kind)}"`)} ${value}`);
+      lines.push(`${tokenFamily}${withLabels(`${tokenLabels}kind="${esc(kind)}"`)} ${value}`);
     }
   }
 
@@ -33,6 +41,14 @@ export function renderPrometheus({
     lines.push("# TYPE agent_tool_calls_total counter");
     for (const [tool, value] of toolEntries) {
       lines.push(`agent_tool_calls_total${withLabels(`tool="${esc(tool)}"`)} ${value}`);
+    }
+  }
+
+  const skillEntries = Object.entries(skills);
+  if (skillEntries.length) {
+    lines.push("# TYPE agent_skill_calls_total counter");
+    for (const [skill, value] of skillEntries) {
+      lines.push(`agent_skill_calls_total${withLabels(`skill="${esc(skill)}"`)} ${value}`);
     }
   }
 

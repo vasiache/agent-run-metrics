@@ -1,6 +1,6 @@
 import os from "node:os";
 
-export function buildPushgatewayUrl({ endpoint, job, instance, labels = {} }) {
+export function buildMetricsPushUrl({ endpoint, job, instance, labels = {} }) {
   if (!endpoint) return null;
   const base = String(endpoint);
   const suffix = Object.entries(labels)
@@ -9,7 +9,7 @@ export function buildPushgatewayUrl({ endpoint, job, instance, labels = {} }) {
   return `${base.replace(/\/+$/, "")}/metrics/job/${encodeURIComponent(job)}/instance/${encodeURIComponent(instance || os.hostname())}${suffix}`;
 }
 
-export function createPushgatewayClient({
+export function createMetricsPushClient({
   config,
   tokenProvider = async () => null,
   fetchImpl = fetch,
@@ -25,7 +25,7 @@ export function createPushgatewayClient({
       if (!config.enabled) return false;
       try {
         const token = await tokenProvider();
-        const url = buildPushgatewayUrl({
+        const url = buildMetricsPushUrl({
           endpoint: config.endpoint,
           job: config.job,
           instance: config.instance,

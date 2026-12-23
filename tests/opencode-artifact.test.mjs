@@ -55,6 +55,13 @@ test("opencode artifact is self-contained with a named export", async () => {
   }
 });
 
+test("opencode artifact is vendor-neutral", async () => {
+  const source = await readFile(ARTIFACT, "utf8");
+  for (const forbidden of [".harness", "eharness", ".saas", "port_transport", "python"]) {
+    assert.equal(source.includes(forbidden), false, `artifact references ${forbidden}`);
+  }
+});
+
 test("opencode artifact copy runs parallel sessions with in-flight idle", async () => {
   const { module, cleanup } = await importArtifactCopy();
   try {

@@ -2,7 +2,7 @@
 
 Two parts:
 
-1. `push-metrics.mjs` sends counters to PushGateway while you work.
+1. `push-metrics.mjs` sends counters to the metrics endpoint while you work.
 2. `session_timeline.py` builds a report for a finished session.
 
 How part 1 works: Claude Code saves every session to a transcript file and
@@ -14,13 +14,13 @@ It holds no state, so a crash or a missed push never corrupts the numbers.
 
 ```bash
 node install.mjs
-# or: node install.mjs --push-gateway http://host:9091
+# or: node install.mjs --metrics-endpoint https://metrics.example.com/push
 # undo: node install.mjs --uninstall
 ```
 
 The installer copies the hook script to `~/.claude/hooks/agent-metrics/`,
-merges the hooks and `AGENT_METRICS_PUSHGATEWAY` into `~/.claude/settings.json`
-(idempotent, existing hooks are preserved), checks the pushgateway and runs a
+merges the hooks and `AGENT_METRICS_ENDPOINTS` into `~/.claude/settings.json`
+(idempotent, existing hooks are preserved), checks the metrics endpoint and runs a
 self-test on the most recent transcript. Restart Claude Code (or open
 `/hooks`) afterwards.
 
@@ -32,13 +32,24 @@ Manual install (fallback): copy `push-metrics.mjs` to
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AGENT_METRICS_PUSHGATEWAY` | required | PushGateway URL, pushes stop without it |
+| `AGENT_METRICS_ENDPOINTS` | required | Push URL, e.g. `https://metrics.example.com/push`. No tenant id in the address: the gateway resolves the tenant from the user's JWT on each push |
 | `AGENT_METRICS_JOB` | `claude-code` | job label |
 | `AGENT_METRICS_RUNTIME` | `claude-code` | runtime label on every series |
 | `AGENT_METRICS_INSTANCE` | hostname | instance label |
 | `AGENT_METRICS_LABELS` | none | extra labels, `k=v,k2=v2` |
-| `AGENT_METRICS_TOKEN` | none | access token, sent in the `Authorization` header |
+| `AGENT_METRICS_TOKEN` | none | bearer token, sent as `Authorization: Bearer <token>` |
+| `AGENT_METRICS_TOKEN_FILE` | none | path to a file with the raw token; the file is reread on every push |
+| `AGENT_METRICS_TOKEN_STORE` | none | grant store: a JSON file with `access_token` and `expires_at` (epoch seconds), written by the platform's login flow; used when no explicit token is configured, reread on every push; stale grants refresh silently by running the refresh command |
+| `AGENT_METRICS_TOKEN_REFRESH_COMMAND` | none | command line that refreshes the grant store, resolved from `PATH` (for example `acme auth token`); must be configured together with `AGENT_METRICS_TOKEN_STORE` — only one of the two is a configuration error that disables delivery |
 | `AGENT_METRICS_DEBUG` | none | print push errors to stderr |
+
+Authentication: configure `AGENT_METRICS_TOKEN_STORE` and
+`AGENT_METRICS_TOKEN_REFRESH_COMMAND` once after the platform login; the
+grant token is picked up automatically on the next push — no
+`AGENT_METRICS_TOKEN` setup needed. Explicit `AGENT_METRICS_TOKEN` or
+`AGENT_METRICS_TOKEN_FILE` still wins over the grant store. Without any
+credential, pushes are skipped silently (set `AGENT_METRICS_DEBUG=1` to see
+why).
 
 Identity and scope labels are filled automatically:
 
@@ -59,8 +70,9 @@ Identity and scope labels are filled automatically:
 Tokens by kind (`input`, `output`, `reasoning`, `cache_read`, `cache_write`),
 tool calls by tool name, skill calls (the `Skill` tool) and plugin calls (the
 `plugin:skill` prefix; every plugin is counted, including this integration),
-the largest context window, session duration. A retried assistant message is
-counted once, not twice.
+the largest prompt size seen in the session (`input + cache_read +
+cache_write`, not the model context window), session duration. A retried
+assistant message is counted once, not twice.
 
 Subagent runs are counted under their own families, labeled with the agent
 type from the run's `meta.json` (`agent_subagent_spawns_total`,
@@ -83,11 +95,12 @@ Prints what would be sent, without any network access.
 ```bash
 python3 session_timeline.py --list
 python3 session_timeline.py --session <id> \
-    --push-gateway http://localhost:9091 --label user=alice
+    --metrics-endpoint http://localhost:9091/api/v1/import/prometheus --label user=alice
 ```
 
-Writes `run.md` and `run.timeline.csv` next to the current directory and sends
-the session summary (tokens, turns, tool calls, edits, duration) to
-PushGateway. Access token comes from `--token` or `AGENT_METRICS_TOKEN`.
+Writes `run.md` and `run.timeline.csv` into the current working directory (the
+`--out` option changes the file prefix) and sends the session summary
+(tokens, turns, tool calls, edits, duration) to the metrics endpoint. Access token
+comes from `--token` or `AGENT_METRICS_TOKEN`.
 Skills, plugins and subagent runs (name, description, tokens, tool calls,
 duration) are listed in the report.

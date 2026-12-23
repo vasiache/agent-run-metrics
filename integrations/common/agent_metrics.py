@@ -1,5 +1,5 @@
 """Shared helpers for the report scripts: label escaping, user identity,
-PushGateway push of the agent_session_* summary. No third-party deps.
+push of the agent_session_* summary to the metrics endpoint. No third-party deps.
 Deployment-specific identity and tenant handling are out of scope here:
 the user label is the OS username, and the push URL is used as given."""
 import getpass
@@ -19,9 +19,9 @@ def esc(s):
     return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
-def push_summary(res, sid, push_gateway, label=(), runtime="unknown", token=None,
+def push_summary(res, sid, metrics_endpoint, label=(), runtime="unknown", token=None,
                  gates=()):
-    """POST the session summary to PushGateway. Print the URL, raise on failure."""
+    """POST the session summary to the metrics endpoint. Print the URL, raise on failure."""
     labels = {k.split("=", 1)[0]: k.split("=", 1)[1] for k in label if "=" in k}
     labels.setdefault("runtime", runtime)
     labels.setdefault("user", getpass.getuser())
@@ -37,7 +37,7 @@ def push_summary(res, sid, push_gateway, label=(), runtime="unknown", token=None
         if "min_edit_to_gate" in g:
             lines.append(f'agent_edit_to_gate_seconds{{session="{esc(sid)}",gate="{esc(g["time"])}"}} '
                          f'{int(g["min_edit_to_gate"] * 60)}')
-    url = (f"{push_gateway.rstrip('/')}/metrics/job/agent"
+    url = (f"{metrics_endpoint.rstrip('/')}/metrics/job/agent"
            f"/instance/{socket.gethostname()}/session/{esc(sid)}")
     headers = {"Content-Type": "text/plain"}
     if token:

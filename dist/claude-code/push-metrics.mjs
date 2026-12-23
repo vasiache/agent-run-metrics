@@ -10,7 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // integrations/common/token-provider.mjs
 import { readFile as defaultReadFile } from "node:fs/promises";
+import { readFileSync as defaultReadFileSync } from "node:fs";
 import { homedir as defaultHomedir } from "node:os";
+import { execFile as defaultExecFile } from "node:child_process";
+import { promisify } from "node:util";
 function resolveTokenPath(path2, homedir) {
   if (path2.startsWith("~/")) return `${homedir()}/${path2.slice(2)}`;
   return path2;
@@ -21,37 +24,103 @@ var TokenConfigurationError = class extends Error {
     this.name = "TokenConfigurationError";
   }
 };
+var EXPIRY_SKEW_SECONDS = 60;
+var REFRESH_TIMEOUT_MS = 15e3;
+function defaultRefresh({ refreshCommand, execFile = defaultExecFile } = {}) {
+  const [program, ...args] = String(refreshCommand).trim().split(/\s+/);
+  const run = promisify(execFile);
+  return async () => {
+    try {
+      const { stdout } = await run(program, args, { timeout: REFRESH_TIMEOUT_MS });
+      const value = String(stdout).trim();
+      return value || null;
+    } catch {
+      return null;
+    }
+  };
+}
+function parseGrant(contents) {
+  let parsed;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const token = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
+  const expiresAt = typeof parsed.expires_at === "number" ? parsed.expires_at : NaN;
+  if (!token || !Number.isFinite(expiresAt)) return null;
+  return { token, expiresAt };
+}
 function createTokenProvider({
   token,
   tokenFile,
+  tokenStore,
+  tokenRefreshCommand,
   readFile: readFile2 = defaultReadFile,
-  homedir = defaultHomedir
+  readFileSync: readFileSync2 = defaultReadFileSync,
+  homedir = defaultHomedir,
+  now = () => Date.now() / 1e3,
+  refresh,
+  execFile = defaultExecFile
 } = {}) {
   const direct = typeof token === "string" ? token.trim() : "";
   if (direct) return async () => direct;
-  if (!tokenFile) return async () => null;
-  return async () => {
+  const hasStore = typeof tokenStore === "string" && tokenStore.trim() !== "";
+  const hasCommand = refresh != null || typeof tokenRefreshCommand === "string" && tokenRefreshCommand.trim() !== "";
+  if (hasStore !== hasCommand) {
+    throw new TokenConfigurationError(
+      "the token store and the token refresh command must be configured together"
+    );
+  }
+  const grantRefresh = refresh ?? (hasCommand ? defaultRefresh({ refreshCommand: tokenRefreshCommand, execFile }) : async () => null);
+  if (!tokenFile && !tokenStore) return async () => null;
+  if (tokenFile) {
+    return async () => {
+      let contents;
+      try {
+        contents = await readFile2(resolveTokenPath(tokenFile, homedir), "utf8");
+      } catch (error) {
+        throw new TokenConfigurationError("configured token file could not be read", { cause: error });
+      }
+      const resolved = String(contents).trim();
+      if (!resolved) throw new TokenConfigurationError("configured token file is empty");
+      return resolved;
+    };
+  }
+  const storePath = resolveTokenPath(tokenStore, homedir);
+  const readFreshGrant = () => {
     let contents;
     try {
-      contents = await readFile2(resolveTokenPath(tokenFile, homedir), "utf8");
-    } catch (error) {
-      throw new TokenConfigurationError("configured token file could not be read", { cause: error });
+      contents = readFileSync2(storePath, "utf8");
+    } catch {
+      return { token: null, stale: false };
     }
-    const resolved = String(contents).trim();
-    if (!resolved) throw new TokenConfigurationError("configured token file is empty");
-    return resolved;
+    const grant = parseGrant(contents);
+    if (!grant) return { token: null, stale: false };
+    if (grant.expiresAt > now() + EXPIRY_SKEW_SECONDS) return { token: grant.token, stale: false };
+    return { token: null, stale: true };
+  };
+  return () => {
+    const first2 = readFreshGrant();
+    if (first2.token) return first2.token;
+    if (!first2.stale) return null;
+    return (async () => {
+      await grantRefresh();
+      return readFreshGrant().token;
+    })();
   };
 }
 
-// integrations/common/pushgateway.mjs
+// integrations/common/metrics-endpoint.mjs
 import os from "node:os";
-function buildPushgatewayUrl({ endpoint, job, instance, labels = {} }) {
+function buildMetricsPushUrl({ endpoint, job, instance, labels = {} }) {
   if (!endpoint) return null;
   const base = String(endpoint);
   const suffix = Object.entries(labels).map(([key, value]) => `/${encodeURIComponent(key)}/${encodeURIComponent(value)}`).join("");
   return `${base.replace(/\/+$/, "")}/metrics/job/${encodeURIComponent(job)}/instance/${encodeURIComponent(instance || os.hostname())}${suffix}`;
 }
-function createPushgatewayClient({
+function createMetricsPushClient({
   config,
   tokenProvider: tokenProvider2 = async () => null,
   fetchImpl = fetch,
@@ -66,7 +135,7 @@ function createPushgatewayClient({
       if (!config.enabled) return false;
       try {
         const token = await tokenProvider2();
-        const url = buildPushgatewayUrl({
+        const url = buildMetricsPushUrl({
           endpoint: config.endpoint,
           job: config.job,
           instance: config.instance,
@@ -98,12 +167,128 @@ function createPushgatewayClient({
 }
 
 // integrations/common/config.mjs
+import { existsSync, readFileSync } from "node:fs";
+var RESERVED_LABELS = /* @__PURE__ */ new Set([
+  "runtime",
+  "session",
+  "project",
+  "instance",
+  "job",
+  "kind",
+  "tool",
+  "skill",
+  "plugin",
+  "agent",
+  "decision",
+  "parent_session"
+]);
+var LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+function readConfigFile(configFilePath) {
+  const paths = Array.isArray(configFilePath) ? configFilePath : [configFilePath];
+  for (const path2 of paths) {
+    if (!path2) continue;
+    let raw;
+    try {
+      if (!existsSync(path2)) continue;
+      raw = readFileSync(path2, "utf8");
+    } catch {
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new MetricsConfigurationError(`invalid config file ${path2}: ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new MetricsConfigurationError(`config file must contain a JSON object: ${path2}`);
+    }
+    return parsed;
+  }
+  return null;
+}
 var MetricsConfigurationError = class extends Error {
   constructor(message) {
     super(message);
     this.name = "MetricsConfigurationError";
   }
 };
+function first(...values) {
+  for (const value of values) {
+    if (value !== void 0 && value !== null && String(value).trim() !== "") return String(value).trim();
+  }
+  return null;
+}
+function booleanValue(value) {
+  return value === true || value === "1" || value === "true";
+}
+function parseLabels(value) {
+  if (!value) return {};
+  if (typeof value === "object" && !Array.isArray(value)) return { ...value };
+  const labels = {};
+  for (const item of String(value).split(",").filter(Boolean)) {
+    const [key, raw] = item.split("=", 2);
+    if (!key || raw === void 0) throw new MetricsConfigurationError("labels must use key=value entries");
+    labels[key.trim()] = raw.trim();
+  }
+  return labels;
+}
+function validateLabels(labels) {
+  for (const [key, value] of Object.entries(labels)) {
+    if (!LABEL_NAME.test(key)) throw new MetricsConfigurationError(`invalid label name: ${key}`);
+    if (RESERVED_LABELS.has(key)) throw new MetricsConfigurationError(`reserved label name: ${key}`);
+    labels[key] = String(value);
+  }
+  return labels;
+}
+function resolveMetricsConfig({ options = {}, env = process.env, runtime, defaults = {}, configFilePath }) {
+  const file = readConfigFile(configFilePath) ?? {};
+  const endpoint = first(options.endpoint, env.AGENT_METRICS_ENDPOINTS, file.endpoint);
+  const debug = booleanValue(options.debug ?? env.AGENT_METRICS_DEBUG ?? file.debug);
+  if (!endpoint) {
+    return {
+      enabled: false,
+      endpoint: null,
+      job: null,
+      runtime,
+      instance: null,
+      labels: {},
+      token: null,
+      tokenFile: null,
+      tokenStore: null,
+      tokenRefreshCommand: null,
+      debug
+    };
+  }
+  const tokenStore = first(options.tokenStore, env.AGENT_METRICS_TOKEN_STORE, file.tokenStore);
+  const tokenRefreshCommand = first(
+    options.tokenRefreshCommand,
+    env.AGENT_METRICS_TOKEN_REFRESH_COMMAND,
+    file.tokenRefreshCommand
+  );
+  if (Boolean(tokenStore) !== Boolean(tokenRefreshCommand)) {
+    throw new MetricsConfigurationError(
+      "the token store and the token refresh command must be configured together"
+    );
+  }
+  return {
+    enabled: true,
+    endpoint,
+    job: first(options.job, env.AGENT_METRICS_JOB, file.job, defaults.job, runtime),
+    runtime: first(options.runtime, env.AGENT_METRICS_RUNTIME, file.runtime, runtime),
+    instance: first(options.instance, env.AGENT_METRICS_INSTANCE, file.instance, defaults.instance),
+    labels: validateLabels({
+      ...parseLabels(file.labels),
+      ...parseLabels(env.AGENT_METRICS_LABELS),
+      ...parseLabels(options.labels)
+    }),
+    token: first(options.token, env.AGENT_METRICS_TOKEN, file.token),
+    tokenFile: first(options.tokenFile, env.AGENT_METRICS_TOKEN_FILE, file.tokenFile),
+    tokenStore,
+    tokenRefreshCommand,
+    debug
+  };
+}
 
 // integrations/common/diff-lines.mjs
 function lineDelta(oldText, newText) {
@@ -313,7 +498,7 @@ function extraLabels() {
   }
   return out;
 }
-var RESERVED_LABELS = /* @__PURE__ */ new Set([
+var RESERVED_LABELS2 = /* @__PURE__ */ new Set([
   "runtime",
   "session",
   "project",
@@ -323,19 +508,22 @@ var RESERVED_LABELS = /* @__PURE__ */ new Set([
   "tool",
   "skill",
   "plugin",
-  "agent"
+  "agent",
+  "decision",
+  "parent_session"
 ]);
-var LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+var LABEL_NAME2 = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 function labelsFor(sessionID, transcriptPath, extra = extraLabels()) {
   const labels = {};
   for (const [key, value] of Object.entries(extra)) {
-    if (!LABEL_NAME.test(key)) throw new MetricsConfigurationError(`invalid label name: ${key}`);
-    if (RESERVED_LABELS.has(key)) throw new MetricsConfigurationError(`reserved label name: ${key}`);
+    if (!LABEL_NAME2.test(key)) throw new MetricsConfigurationError(`invalid label name: ${key}`);
+    if (RESERVED_LABELS2.has(key)) throw new MetricsConfigurationError(`reserved label name: ${key}`);
     labels[key] = String(value);
   }
   labels.runtime = process.env.AGENT_METRICS_RUNTIME || "claude-code";
   labels.user = os2.userInfo().username;
   if (sessionID) labels.session = String(sessionID);
+  if (sessionID) labels.parent_session = String(sessionID);
   const project = projectFromTranscript(transcriptPath);
   if (project) labels.project = project;
   return labels;
@@ -434,15 +622,21 @@ function render(acc, labels, subagents = []) {
   if (durLines.length) L.push(`# TYPE agent_subagent_duration_seconds gauge`, ...durLines);
   return L.join("\n") + "\n";
 }
-var tokenProvider = createTokenProvider({
-  token: process.env.AGENT_METRICS_TOKEN,
-  tokenFile: process.env.AGENT_METRICS_TOKEN_FILE
-});
+var tokenProvider = async () => null;
+function configureTokenProvider() {
+  const metricsConfig = resolveMetricsConfig({ options: {}, env: process.env, runtime: "claude-code" });
+  tokenProvider = createTokenProvider({
+    token: metricsConfig.token,
+    tokenFile: metricsConfig.tokenFile,
+    tokenStore: metricsConfig.tokenStore,
+    tokenRefreshCommand: metricsConfig.tokenRefreshCommand
+  });
+}
 async function push(body, labels) {
-  const endpoint = process.env.AGENT_METRICS_PUSHGATEWAY;
+  const endpoint = process.env.AGENT_METRICS_ENDPOINTS;
   if (!endpoint) return false;
   const debug = !!process.env.AGENT_METRICS_DEBUG;
-  const client = createPushgatewayClient({
+  const client = createMetricsPushClient({
     config: {
       enabled: true,
       endpoint,
@@ -506,6 +700,12 @@ async function main() {
       labels,
       await aggregateSubagents(transcript)
     ));
+    return;
+  }
+  try {
+    configureTokenProvider();
+  } catch (error) {
+    if (process.env.AGENT_METRICS_DEBUG) console.error(`agent-metrics: ${error.message}, push disabled`);
     return;
   }
   const event = input.hook_event_name || process.env.AGENT_METRICS_HOOK_EVENT || "";

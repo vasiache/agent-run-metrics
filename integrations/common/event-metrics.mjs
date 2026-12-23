@@ -92,16 +92,23 @@ export function createEventMetrics({
           runtime: config.runtime,
           session: state.sessionID,
           project: state.projectLabel,
+          // the session that owns the work: the parent for a subagent,
+          // the session itself for a main session
+          parent_session: snapshot.parentSessionID || state.sessionID,
         };
         const body = renderPrometheus({
           labels,
           tokens: snapshot.tokens,
           tools: snapshot.tools,
+          skills: snapshot.skills,
           toolDurationMs: snapshot.toolDurationMs,
           edits: snapshot.edits,
           permissions: snapshot.permissions,
           contextMax: snapshot.contextMax,
           durationSeconds: snapshot.durationSeconds,
+          subagent: snapshot.parentSessionID
+            ? { agent: snapshot.agentName || "unknown" }
+            : undefined,
         });
         const delivered = await client.push({ labels, body });
         if (delivered) state.deliveredRevision = renderedRevision;

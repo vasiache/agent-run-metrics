@@ -1,0 +1,5 @@
+{
+  "endpoint": "https://metrics.example.com/push",
+  "tokenStore": "/fixture/store.json",
+  "tokenRefreshCommand": "grant-refresh-fixture auth token"
+}

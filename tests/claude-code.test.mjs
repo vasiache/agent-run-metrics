@@ -167,3 +167,28 @@ test("claude code renders edit and duration families", () => {
   assert.match(text, /# TYPE agent_tool_duration_seconds_total counter\n/);
   assert.match(text, /agent_tool_duration_seconds_total\{runtime="claude-code",session="s1",tool="Bash"\} 1\.5\n/);
 });
+
+test("claude code names the owning session in every series", () => {
+  const user = os.userInfo().username;
+  const labels = labelsFor(
+    "ses_ce7aAAAA-and-more",
+    `/home/${user}/proj/.claude/projects/-home-${user}-proj/ses_ce7aAAAA-and-more.jsonl`,
+  );
+  assert.equal(labels.parent_session, "ses_ce7aAAAA-and-more");
+});
+
+test("claude code rejects a custom parent_session label", () => {
+  const user = os.userInfo().username;
+  assert.throws(
+    () => labelsFor("ses_A-full", `/home/${user}/proj/.claude/projects/-home-${user}-proj/x.jsonl`, { parent_session: "evil" }),
+    MetricsConfigurationError,
+  );
+});
+
+test("claude code rejects a custom decision label", () => {
+  const user = os.userInfo().username;
+  assert.throws(
+    () => labelsFor("ses_A-full", `/home/${user}/proj/.claude/projects/-home-${user}-proj/x.jsonl`, { decision: "evil" }),
+    MetricsConfigurationError,
+  );
+});

@@ -144,9 +144,9 @@ def main():
     ap.add_argument("--plan", help="plan file path substring")
     ap.add_argument("--src", help="source path substring")
     ap.add_argument("--out", default="run", help="output file prefix")
-    ap.add_argument("--push-gateway", help="PushGateway URL (http://host:9091), pushes the session summary")
+    ap.add_argument("--metrics-endpoint", help="metrics endpoint URL (https://metrics.example.com/push), pushes the session summary")
     ap.add_argument("--label", action="append", default=[],
-                    help="PushGateway label: key=value (user=alice, task=PROJ-123, profile=test)")
+                    help="metrics label: key=value (user=alice, task=PROJ-123, profile=test)")
     ap.add_argument("--runtime", default="opencode", help="runtime label")
     ap.add_argument("--token", help="bearer token for cloud metrics endpoint (optional)")
     a = ap.parse_args()
@@ -162,8 +162,8 @@ def main():
     ev = load_events(db, sid, re.compile(a.gate_regex, re.I) if a.gate_regex else None)
     res = analyze(ev, re.compile(a.watch, re.I) if a.watch else None, a.plan, a.src)
 
-    if a.push_gateway:
-        push_summary(res, sid, a.push_gateway, label=a.label, runtime=a.runtime, token=a.token,
+    if a.metrics_endpoint:
+        push_summary(res, sid, a.metrics_endpoint, label=a.label, runtime=a.runtime, token=a.token,
                      gates=res.get("gates", []))
 
     with open(f"{a.out}.timeline.csv", "w", newline="") as f:

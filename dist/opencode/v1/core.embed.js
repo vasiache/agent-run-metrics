@@ -15,7 +15,8 @@ var RESERVED_LABELS = /* @__PURE__ */ new Set([
   "skill",
   "plugin",
   "agent",
-  "decision"
+  "decision",
+  "parent_session"
 ]);
 var LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 function readConfigFile(configFilePath) {
@@ -78,7 +79,7 @@ function validateLabels(labels) {
 }
 function resolveMetricsConfig({ options = {}, env = process.env, runtime, defaults = {}, configFilePath }) {
   const file = readConfigFile(configFilePath) ?? {};
-  const endpoint = first(options.endpoint, env.AGENT_METRICS_PUSHGATEWAY, file.endpoint);
+  const endpoint = first(options.endpoint, env.AGENT_METRICS_ENDPOINTS, file.endpoint);
   const debug = booleanValue(options.debug ?? env.AGENT_METRICS_DEBUG ?? file.debug);
   if (!endpoint) {
     return {
@@ -90,25 +91,47 @@ function resolveMetricsConfig({ options = {}, env = process.env, runtime, defaul
       labels: {},
       token: null,
       tokenFile: null,
+      tokenStore: null,
+      tokenRefreshCommand: null,
       debug
     };
+  }
+  const tokenStore = first(options.tokenStore, env.AGENT_METRICS_TOKEN_STORE, file.tokenStore);
+  const tokenRefreshCommand = first(
+    options.tokenRefreshCommand,
+    env.AGENT_METRICS_TOKEN_REFRESH_COMMAND,
+    file.tokenRefreshCommand
+  );
+  if (Boolean(tokenStore) !== Boolean(tokenRefreshCommand)) {
+    throw new MetricsConfigurationError(
+      "the token store and the token refresh command must be configured together"
+    );
   }
   return {
     enabled: true,
     endpoint,
-    job: first(options.job, env.AGENT_METRICS_JOB, defaults.job, file.job, runtime),
+    job: first(options.job, env.AGENT_METRICS_JOB, file.job, defaults.job, runtime),
     runtime: first(options.runtime, env.AGENT_METRICS_RUNTIME, file.runtime, runtime),
-    instance: first(options.instance, env.AGENT_METRICS_INSTANCE, defaults.instance, file.instance),
-    labels: validateLabels(parseLabels(options.labels ?? env.AGENT_METRICS_LABELS ?? file.labels)),
+    instance: first(options.instance, env.AGENT_METRICS_INSTANCE, file.instance, defaults.instance),
+    labels: validateLabels({
+      ...parseLabels(file.labels),
+      ...parseLabels(env.AGENT_METRICS_LABELS),
+      ...parseLabels(options.labels)
+    }),
     token: first(options.token, env.AGENT_METRICS_TOKEN, file.token),
     tokenFile: first(options.tokenFile, env.AGENT_METRICS_TOKEN_FILE, file.tokenFile),
+    tokenStore,
+    tokenRefreshCommand,
     debug
   };
 }
 
 // integrations/common/token-provider.mjs
 import { readFile as defaultReadFile } from "node:fs/promises";
+import { readFileSync as defaultReadFileSync } from "node:fs";
 import { homedir as defaultHomedir } from "node:os";
+import { execFile as defaultExecFile } from "node:child_process";
+import { promisify } from "node:util";
 function resolveTokenPath(path, homedir2) {
   if (path.startsWith("~/")) return `${homedir2()}/${path.slice(2)}`;
   return path;
@@ -119,37 +142,103 @@ var TokenConfigurationError = class extends Error {
     this.name = "TokenConfigurationError";
   }
 };
+var EXPIRY_SKEW_SECONDS = 60;
+var REFRESH_TIMEOUT_MS = 15e3;
+function defaultRefresh({ refreshCommand, execFile = defaultExecFile } = {}) {
+  const [program, ...args] = String(refreshCommand).trim().split(/\s+/);
+  const run = promisify(execFile);
+  return async () => {
+    try {
+      const { stdout } = await run(program, args, { timeout: REFRESH_TIMEOUT_MS });
+      const value = String(stdout).trim();
+      return value || null;
+    } catch {
+      return null;
+    }
+  };
+}
+function parseGrant(contents) {
+  let parsed;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const token = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
+  const expiresAt = typeof parsed.expires_at === "number" ? parsed.expires_at : NaN;
+  if (!token || !Number.isFinite(expiresAt)) return null;
+  return { token, expiresAt };
+}
 function createTokenProvider({
   token,
   tokenFile,
+  tokenStore,
+  tokenRefreshCommand,
   readFile = defaultReadFile,
-  homedir: homedir2 = defaultHomedir
+  readFileSync: readFileSync2 = defaultReadFileSync,
+  homedir: homedir2 = defaultHomedir,
+  now = () => Date.now() / 1e3,
+  refresh,
+  execFile = defaultExecFile
 } = {}) {
   const direct = typeof token === "string" ? token.trim() : "";
   if (direct) return async () => direct;
-  if (!tokenFile) return async () => null;
-  return async () => {
+  const hasStore = typeof tokenStore === "string" && tokenStore.trim() !== "";
+  const hasCommand = refresh != null || typeof tokenRefreshCommand === "string" && tokenRefreshCommand.trim() !== "";
+  if (hasStore !== hasCommand) {
+    throw new TokenConfigurationError(
+      "the token store and the token refresh command must be configured together"
+    );
+  }
+  const grantRefresh = refresh ?? (hasCommand ? defaultRefresh({ refreshCommand: tokenRefreshCommand, execFile }) : async () => null);
+  if (!tokenFile && !tokenStore) return async () => null;
+  if (tokenFile) {
+    return async () => {
+      let contents;
+      try {
+        contents = await readFile(resolveTokenPath(tokenFile, homedir2), "utf8");
+      } catch (error) {
+        throw new TokenConfigurationError("configured token file could not be read", { cause: error });
+      }
+      const resolved = String(contents).trim();
+      if (!resolved) throw new TokenConfigurationError("configured token file is empty");
+      return resolved;
+    };
+  }
+  const storePath = resolveTokenPath(tokenStore, homedir2);
+  const readFreshGrant = () => {
     let contents;
     try {
-      contents = await readFile(resolveTokenPath(tokenFile, homedir2), "utf8");
-    } catch (error) {
-      throw new TokenConfigurationError("configured token file could not be read", { cause: error });
+      contents = readFileSync2(storePath, "utf8");
+    } catch {
+      return { token: null, stale: false };
     }
-    const resolved = String(contents).trim();
-    if (!resolved) throw new TokenConfigurationError("configured token file is empty");
-    return resolved;
+    const grant = parseGrant(contents);
+    if (!grant) return { token: null, stale: false };
+    if (grant.expiresAt > now() + EXPIRY_SKEW_SECONDS) return { token: grant.token, stale: false };
+    return { token: null, stale: true };
+  };
+  return () => {
+    const first2 = readFreshGrant();
+    if (first2.token) return first2.token;
+    if (!first2.stale) return null;
+    return (async () => {
+      await grantRefresh();
+      return readFreshGrant().token;
+    })();
   };
 }
 
-// integrations/common/pushgateway.mjs
+// integrations/common/metrics-endpoint.mjs
 import os from "node:os";
-function buildPushgatewayUrl({ endpoint, job, instance, labels = {} }) {
+function buildMetricsPushUrl({ endpoint, job, instance, labels = {} }) {
   if (!endpoint) return null;
   const base = String(endpoint);
   const suffix = Object.entries(labels).map(([key, value]) => `/${encodeURIComponent(key)}/${encodeURIComponent(value)}`).join("");
   return `${base.replace(/\/+$/, "")}/metrics/job/${encodeURIComponent(job)}/instance/${encodeURIComponent(instance || os.hostname())}${suffix}`;
 }
-function createPushgatewayClient({
+function createMetricsPushClient({
   config,
   tokenProvider = async () => null,
   fetchImpl = fetch,
@@ -164,7 +253,7 @@ function createPushgatewayClient({
       if (!config.enabled) return false;
       try {
         const token = await tokenProvider();
-        const url = buildPushgatewayUrl({
+        const url = buildMetricsPushUrl({
           endpoint: config.endpoint,
           job: config.job,
           instance: config.instance,
@@ -237,8 +326,11 @@ function createSessionAggregator({ maxSessions = 1e3, maxMessages = 1e3 } = {}) 
         key,
         sessionLabel: String(event.sessionID),
         projectLabel: event.project.label || event.project.key,
+        parentSessionID: void 0,
+        agentName: void 0,
         tokens: {},
         tools: {},
+        skills: {},
         toolDurationMs: {},
         edits: { added: 0, deleted: 0 },
         permissions: {},
@@ -253,14 +345,35 @@ function createSessionAggregator({ maxSessions = 1e3, maxMessages = 1e3 } = {}) 
     touch(state);
     return state;
   }
+  function applySessionMeta(state, event) {
+    let changed = false;
+    if (event.parentSessionID && state.parentSessionID !== event.parentSessionID) {
+      state.parentSessionID = String(event.parentSessionID);
+      changed = true;
+    }
+    if (event.agentName && state.agentName !== event.agentName) {
+      state.agentName = String(event.agentName);
+      changed = true;
+    }
+    if (changed) bumpRevision(state.key);
+  }
   function apply(event) {
     if (!event?.project?.key || !event?.sessionID) return;
     if (event.type === "session.idle") return;
     const key = sessionKey(event.project.key, event.sessionID);
+    if (event.type === "session.meta") {
+      const state2 = ensureState(event, key);
+      applySessionMeta(state2, event);
+      return;
+    }
     if (event.type === "tool.finished") {
       if (!event.tool) return;
       const state2 = ensureState(event, key);
+      applySessionMeta(state2, event);
       state2.tools[event.tool] = (state2.tools[event.tool] || 0) + 1;
+      if (event.skill) {
+        state2.skills[event.skill] = (state2.skills[event.skill] || 0) + 1;
+      }
       if (typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs > 0) {
         state2.toolDurationMs[event.tool] = (state2.toolDurationMs[event.tool] || 0) + event.durationMs;
       }
@@ -272,6 +385,7 @@ function createSessionAggregator({ maxSessions = 1e3, maxMessages = 1e3 } = {}) 
       const deleted = typeof event.deleted === "number" && Number.isFinite(event.deleted) && event.deleted > 0 ? event.deleted : 0;
       if (!added && !deleted) return;
       const state2 = ensureState(event, key);
+      applySessionMeta(state2, event);
       state2.edits.added += added;
       state2.edits.deleted += deleted;
       bumpRevision(key);
@@ -280,12 +394,14 @@ function createSessionAggregator({ maxSessions = 1e3, maxMessages = 1e3 } = {}) 
     if (event.type === "permission.decided") {
       if (event.decision !== "allow" && event.decision !== "deny") return;
       const state2 = ensureState(event, key);
+      applySessionMeta(state2, event);
       state2.permissions[event.decision] = (state2.permissions[event.decision] || 0) + 1;
       bumpRevision(key);
       return;
     }
     if (event.type !== "message.usage" || !event.messageID) return;
     const state = ensureState(event, key);
+    applySessionMeta(state, event);
     const total = usageTotal(event.usage);
     const seen = state.messages.get(event.messageID) || ZERO_USAGE;
     let changed = false;
@@ -323,10 +439,13 @@ function createSessionAggregator({ maxSessions = 1e3, maxMessages = 1e3 } = {}) 
     return {
       tokens: { ...state.tokens },
       tools: { ...state.tools },
+      skills: { ...state.skills },
       toolDurationMs: { ...state.toolDurationMs },
       edits: { ...state.edits },
       permissions: { ...state.permissions },
       contextMax: state.contextMax,
+      parentSessionID: state.parentSessionID,
+      agentName: state.agentName,
       durationSeconds: Math.max(0, Math.round((now - state.startedAt) / 1e3))
     };
   }
@@ -350,21 +469,25 @@ function renderPrometheus({
   labels = {},
   tokens = {},
   tools = {},
+  skills = {},
   toolDurationMs = {},
   edits = {},
   permissions = {},
   contextMax = 0,
-  durationSeconds = 0
+  durationSeconds = 0,
+  subagent = void 0
 }) {
   const labelStr = Object.entries(labels).map(([k, v]) => `${esc(k)}="${esc(v)}"`).join(",");
   const withLabels = (extra) => `{${labelStr ? labelStr + "," : ""}${extra}}`;
   const bare = labelStr ? `{${labelStr}}` : "";
   const lines = [];
+  const tokenFamily = subagent?.agent ? "agent_subagent_tokens_total" : "agent_tokens_total";
+  const tokenLabels = subagent?.agent ? `agent="${esc(subagent.agent)}",` : "";
   const tokenEntries = Object.entries(tokens);
   if (tokenEntries.length) {
-    lines.push("# TYPE agent_tokens_total counter");
+    lines.push(`# TYPE ${tokenFamily} counter`);
     for (const [kind, value] of tokenEntries) {
-      lines.push(`agent_tokens_total${withLabels(`kind="${esc(kind)}"`)} ${value}`);
+      lines.push(`${tokenFamily}${withLabels(`${tokenLabels}kind="${esc(kind)}"`)} ${value}`);
     }
   }
   const toolEntries = Object.entries(tools);
@@ -372,6 +495,13 @@ function renderPrometheus({
     lines.push("# TYPE agent_tool_calls_total counter");
     for (const [tool, value] of toolEntries) {
       lines.push(`agent_tool_calls_total${withLabels(`tool="${esc(tool)}"`)} ${value}`);
+    }
+  }
+  const skillEntries = Object.entries(skills);
+  if (skillEntries.length) {
+    lines.push("# TYPE agent_skill_calls_total counter");
+    for (const [skill, value] of skillEntries) {
+      lines.push(`agent_skill_calls_total${withLabels(`skill="${esc(skill)}"`)} ${value}`);
     }
   }
   const editEntries = Object.entries(edits).filter(([, value]) => value > 0);
@@ -478,17 +608,22 @@ function createEventMetrics({
           ...config.labels,
           runtime: config.runtime,
           session: state.sessionID,
-          project: state.projectLabel
+          project: state.projectLabel,
+          // the session that owns the work: the parent for a subagent,
+          // the session itself for a main session
+          parent_session: snapshot.parentSessionID || state.sessionID
         };
         const body = renderPrometheus({
           labels,
           tokens: snapshot.tokens,
           tools: snapshot.tools,
+          skills: snapshot.skills,
           toolDurationMs: snapshot.toolDurationMs,
           edits: snapshot.edits,
           permissions: snapshot.permissions,
           contextMax: snapshot.contextMax,
-          durationSeconds: snapshot.durationSeconds
+          durationSeconds: snapshot.durationSeconds,
+          subagent: snapshot.parentSessionID ? { agent: snapshot.agentName || "unknown" } : void 0
         });
         const delivered = await client.push({ labels, body });
         if (delivered) state.deliveredRevision = renderedRevision;
@@ -603,14 +738,74 @@ var MetricsPlugin = async (input, options = {}) => {
     defaults: { instance: hostname() },
     configFilePath: configFilePathCandidates()
   });
-  const client = createPushgatewayClient({ config, tokenProvider: createTokenProvider(config) });
-  const metrics = createEventMetrics({ config, client, aggregator: createSessionAggregator() });
-  const key = input?.project?.id || input?.worktree || input?.directory;
-  const directory = input?.worktree || input?.directory || key;
-  const project = key ? { key, label: directory ? basename(directory) : key } : null;
+  const client = createMetricsPushClient({ config, tokenProvider: createTokenProvider(config) });
   function debug(message) {
     if (config.debug) console.error(`[agent-run-metrics] ${message}`);
   }
+  const sessionMeta = /* @__PURE__ */ new Map();
+  const pendingMeta = /* @__PURE__ */ new Map();
+  const MAX_SESSION_META = 1e3;
+  function rememberSessionMeta(sessionID, meta) {
+    if (!sessionID || !meta) return;
+    while (sessionMeta.size >= MAX_SESSION_META) {
+      sessionMeta.delete(sessionMeta.keys().next().value);
+    }
+    sessionMeta.set(String(sessionID), meta);
+  }
+  function metaFromInfo(info) {
+    if (!info || typeof info !== "object") return void 0;
+    const meta = {};
+    if (info.parentID) meta.parentSessionID = String(info.parentID);
+    if (info.agent) meta.agentName = String(info.agent);
+    return meta;
+  }
+  function observeSessionEvent(event) {
+    const info = event?.properties?.info;
+    if (!info || typeof info !== "object") return void 0;
+    const id = info.id ?? info.sessionID;
+    if (!id) return void 0;
+    const meta = metaFromInfo(info);
+    rememberSessionMeta(id, meta);
+    return meta;
+  }
+  function metaFor(sessionID) {
+    return sessionMeta.get(String(sessionID));
+  }
+  const host = input?.client;
+  const canAskHost = Boolean(host?.session?.get);
+  async function resolveSessionMeta(sessionID) {
+    const key2 = String(sessionID);
+    if (sessionMeta.has(key2)) return sessionMeta.get(key2);
+    if (pendingMeta.has(key2)) return pendingMeta.get(key2);
+    if (!canAskHost) return {};
+    const promise = (async () => {
+      try {
+        const response = await host.session.get({ path: { id: key2 } });
+        const info = response?.data ?? response;
+        const meta = metaFromInfo(info);
+        rememberSessionMeta(key2, meta);
+        return meta;
+      } catch {
+        debug(`session metadata unavailable for ${key2}; the session is counted as main`);
+        rememberSessionMeta(key2, {});
+        return {};
+      }
+    })();
+    pendingMeta.set(key2, promise);
+    try {
+      return await promise;
+    } finally {
+      pendingMeta.delete(key2);
+    }
+  }
+  const metrics = createEventMetrics({
+    config,
+    client,
+    aggregator: createSessionAggregator()
+  });
+  const key = input?.project?.id || input?.worktree || input?.directory;
+  const directory = input?.worktree || input?.directory || key;
+  const project = key ? { key, label: directory ? basename(directory) : key } : null;
   const pendingToolStarts = /* @__PURE__ */ new Map();
   const MAX_PENDING_TOOL_STARTS = 1e3;
   function rememberToolStart(callID, tool) {
@@ -635,21 +830,38 @@ var MetricsPlugin = async (input, options = {}) => {
       if (!project) return debug("event dropped: no project identity from the host");
       const sessionID = String(toolInput.sessionID);
       const tool = String(toolInput.tool || toolInput.toolName || "unknown");
+      const skill = tool === "skill" ? toolInput.args?.name : void 0;
+      const known = metaFor(sessionID);
+      const meta = known ?? (canAskHost ? await resolveSessionMeta(sessionID) : {});
       metrics.handle({
         type: "tool.finished",
         sessionID,
         project,
         tool,
+        ...skill ? { skill: String(skill) } : {},
+        ...meta,
         durationMs: takeToolDuration(toolInput.callID),
         time: Date.now()
       });
       const diff = result?.metadata?.diff;
       if (typeof diff === "string") {
         const { added, deleted } = countDiffLines(diff);
-        metrics.handle({ type: "file.edited", sessionID, project, added, deleted, time: Date.now() });
+        metrics.handle({
+          type: "file.edited",
+          sessionID,
+          project,
+          added,
+          deleted,
+          ...meta,
+          time: Date.now()
+        });
       }
     },
     event: async ({ event }) => {
+      if (event?.type === "session.created" || event?.type === "session.updated") {
+        observeSessionEvent(event);
+        return;
+      }
       if (event?.type === "session.idle") {
         const sessionID = event.properties?.sessionID;
         if (!sessionID || !project) {
@@ -663,11 +875,14 @@ var MetricsPlugin = async (input, options = {}) => {
         const sessionID = event.properties?.sessionID;
         if (!sessionID) return;
         if (!project) return debug("event dropped: no project identity from the host");
+        const known2 = metaFor(sessionID);
+        const meta2 = known2 ?? (canAskHost ? await resolveSessionMeta(sessionID) : {});
         metrics.handle({
           type: "permission.decided",
           sessionID: String(sessionID),
           project,
           decision: event.properties.response === "reject" ? "deny" : "allow",
+          ...meta2,
           time: Date.now()
         });
         return;
@@ -676,11 +891,14 @@ var MetricsPlugin = async (input, options = {}) => {
       const info = event.properties?.info || {};
       if (info.role !== "assistant" || !info.id || !info.sessionID) return;
       if (!project) return debug("event dropped: no project identity from the host");
+      const known = metaFor(info.sessionID);
+      const meta = known ?? (canAskHost ? await resolveSessionMeta(info.sessionID) : {});
       metrics.handle({
         type: "message.usage",
         sessionID: String(info.sessionID),
         messageID: String(info.id),
         project,
+        ...meta,
         usage: normalizeUsage(info.tokens),
         time: Date.now()
       });

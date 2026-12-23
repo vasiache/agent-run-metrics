@@ -1,6 +1,8 @@
 {
   "env": {
-    "AGENT_METRICS_PUSHGATEWAY": "http://localhost:9091"
+    "AGENT_METRICS_ENDPOINTS": "https://metrics.example.com/push",
+    "AGENT_METRICS_TOKEN_STORE": "~/path/to/grant-store.json",
+    "AGENT_METRICS_TOKEN_REFRESH_COMMAND": "grant-refresh-command auth token"
   },
   "hooks": {
     "PostToolUse": [

@@ -3,9 +3,25 @@ import assert from "node:assert/strict";
 
 import { MetricsPlugin } from "../integrations/opencode/plugin.js";
 
+// Isolate from the machine's real grant store: a configured store would
+// otherwise be read (and silently refreshed) during tests. A missing fixture
+// path reproduces "no credential" without touching the real grant file. The
+// store and its refresh command are configured as a pair.
+process.env.AGENT_METRICS_TOKEN_STORE = "/nonexistent-grant-fixture/token.json";
+process.env.AGENT_METRICS_TOKEN_REFRESH_COMMAND = "grant-refresh-fixture auth token";
+
 const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
 };
+
+// token-file reads are real I/O on the threadpool: poll on a real timer
+// instead of a fixed sleep
+async function waitForCalls(fetch, count, deadlineMs = 5000) {
+  const deadline = Date.now() + deadlineMs;
+  while (fetch.calls.length < count && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 function fetchRecorder() {
   const calls = [];
@@ -316,5 +332,180 @@ test("opencode v1 reads deployment config file from OPENCODE_CONFIG_DIR", async 
   } finally {
     if (savedDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
     else process.env.OPENCODE_CONFIG_DIR = savedDir;
+  }
+});
+
+// The plugin has no homedir injection point, so the test points os.homedir()
+// at a temporary home through process.env.HOME (node reads $HOME on POSIX).
+test("opencode v1 expands ~ in tokenFile and sends the file token as a bearer token", async () => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const home = await mkdtemp(path.join(tmpdir(), "arm-home-"));
+  // surrounding whitespace proves the file content is trimmed before the push
+  await writeFile(path.join(home, "gateway.token"), "  \n  home-file-token  \n\n");
+
+  const savedEnv = {};
+  for (const key of ["HOME", ...Object.keys(process.env)]) {
+    if (key === "HOME" || key.startsWith("AGENT_METRICS_")) {
+      savedEnv[key] = process.env[key];
+    }
+  }
+  process.env.HOME = home;
+  for (const key of Object.keys(savedEnv)) {
+    if (key !== "HOME" && savedEnv[key] !== undefined) delete process.env[key];
+  }
+
+  const fetch = fetchRecorder();
+  try {
+    await withFetch(fetch, async () => {
+      const plugin = await MetricsPlugin(
+        { project: { id: "proj-1" }, directory: "/work/demo" },
+        { endpoint: "https://gateway.example/push", tokenFile: "~/gateway.token" },
+      );
+      await plugin.event({ event: usageMessage("ses_A-full", "m1", { input: 100 }) });
+      await plugin.event({ event: { type: "session.idle", properties: { sessionID: "ses_A-full" } } });
+      await waitForCalls(fetch, 1);
+      await settle();
+      assert.equal(fetch.calls.length, 1);
+      assert.equal(fetch.calls[0].headers.Authorization, "Bearer home-file-token");
+      fetch.deliverAll();
+      await settle();
+      await plugin.dispose();
+    });
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("opencode v1 reports a subagent with its parent session and agent", async () => {
+  const fetch = fetchRecorder();
+  await withFetch(fetch, async () => {
+    const plugin = await MetricsPlugin({ project: { id: "proj-1" }, directory: "/work/demo" }, { endpoint: "https://gateway.example/push" });
+
+    await plugin.event({
+      event: {
+        type: "session.created",
+        properties: { info: { id: "ses_child", parentID: "ses_parent", agent: "general" } },
+      },
+    });
+    await plugin.event({ event: usageMessage("ses_child", "msg-1", { input: 100, output: 20 }) });
+    await plugin.event({ event: { type: "session.idle", properties: { sessionID: "ses_child" } } });
+    await settle();
+    assert.equal(fetch.calls.length, 1);
+    fetch.deliverAll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fetch.deliverAll();
+    await settle();
+
+    const body = fetch.calls[0].body;
+    assert.match(body, /parent_session="ses_parent"/);
+    assert.match(body, /agent_subagent_tokens_total\{[^}]*agent="general",kind="input"\} 100/);
+    assert.match(body, /agent_subagent_tokens_total\{[^}]*agent="general",kind="output"\} 20/);
+    assert.equal((body.match(/# TYPE agent_tokens_total/g) || []).length, 0);
+    await plugin.dispose();
+  });
+});
+
+test("opencode v1 counts skill calls by skill name", async () => {
+  const fetch = fetchRecorder();
+  await withFetch(fetch, async () => {
+    const plugin = await MetricsPlugin({ project: { id: "proj-1" }, directory: "/work/demo" }, { endpoint: "https://gateway.example/push" });
+
+    await plugin.event({ event: usageMessage("ses_A-full", "msg-1", { input: 100 }) });
+    await plugin["tool.execute.after"]({ tool: "skill", sessionID: "ses_A-full", args: { name: "deslop" } });
+    await plugin.event({ event: { type: "session.idle", properties: { sessionID: "ses_A-full" } } });
+    await settle();
+    fetch.deliverAll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fetch.deliverAll();
+    await settle();
+
+    const body = fetch.calls[fetch.calls.length - 1].body;
+    assert.match(body, /agent_skill_calls_total\{[^}]*skill="deslop"\} 1/);
+    assert.match(body, /agent_tool_calls_total\{[^}]*tool="skill"\} 1/);
+    await plugin.dispose();
+  });
+});
+
+test("opencode v1 asks the host once about a session it has not seen", async () => {
+  const fetch = fetchRecorder();
+  await withFetch(fetch, async () => {
+    const asked = [];
+    const host = {
+      session: {
+        get: async ({ path }) => {
+          asked.push(path.id);
+          return { data: { id: path.id, parentID: "ses_parent", agent: "general" } };
+        },
+      },
+    };
+    const plugin = await MetricsPlugin({ project: { id: "proj-1" }, directory: "/work/demo", client: host }, { endpoint: "https://gateway.example/push" });
+
+    await plugin.event({ event: usageMessage("ses_child", "msg-1", { input: 100 }) });
+    await plugin.event({ event: usageMessage("ses_child", "msg-2", { input: 10 }) });
+    await plugin.event({ event: { type: "session.idle", properties: { sessionID: "ses_child" } } });
+    await settle();
+    fetch.deliverAll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fetch.deliverAll();
+    await settle();
+
+    assert.deepEqual(asked, ["ses_child"]); // the answer is cached
+    const body = fetch.calls[fetch.calls.length - 1].body;
+    assert.match(body, /parent_session="ses_parent"/);
+    assert.match(body, /agent_subagent_tokens_total\{[^}]*agent="general",kind="input"\} 110/);
+    await plugin.dispose();
+  });
+});
+
+test("opencode v1 reports a failed host session lookup and counts the session as main", async () => {
+  const fetch = fetchRecorder();
+  const errors = [];
+  const original = console.error;
+  console.error = (message) => errors.push(message);
+  try {
+    await withFetch(fetch, async () => {
+      const asked = [];
+      const host = {
+        session: {
+          get: async ({ path }) => {
+            asked.push(path.id);
+            throw new Error("host session lookup failed");
+          },
+        },
+      };
+      const plugin = await MetricsPlugin(
+        { project: { id: "proj-1" }, directory: "/work/demo", client: host },
+        { endpoint: "https://gateway.example/push", debug: true },
+      );
+
+      await plugin.event({ event: usageMessage("ses_child", "msg-1", { input: 100 }) });
+      await plugin.event({ event: usageMessage("ses_child", "msg-2", { input: 10 }) });
+      await plugin.event({ event: { type: "session.idle", properties: { sessionID: "ses_child" } } });
+      await settle();
+      fetch.deliverAll();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      fetch.deliverAll();
+      await settle();
+
+      assert.deepEqual(asked, ["ses_child"]); // the failed answer is cached too
+      const logged = errors.join("\n");
+      assert.match(logged, /\[agent-run-metrics\]/);
+      assert.match(logged, /session metadata/i);
+      assert.equal((logged.match(/session metadata/gi) || []).length, 1); // once per session
+      assert.equal(logged.includes("host session lookup failed"), false); // no host payload
+
+      const body = fetch.calls[fetch.calls.length - 1].body;
+      assert.match(body, /agent_tokens_total\{[^}]*kind="input"\} 110/); // counted as a main session
+      assert.equal((body.match(/# TYPE agent_subagent_tokens_total/g) || []).length, 0);
+      await plugin.dispose();
+    });
+  } finally {
+    console.error = original;
   }
 });

@@ -178,3 +178,30 @@ test("session aggregator sums tool durations per tool and stays without one", ()
   assert.deepEqual(snap.toolDurationMs, { edit: 4000, bash: 125 });
   assert.equal(snap.tools.edit, 2);
 });
+
+test("session aggregator counts skill calls by name", () => {
+  const aggregator = createSessionAggregator();
+  aggregator.apply(usageEvent({ type: "tool.finished", messageID: undefined, tool: "skill", skill: "deslop" }));
+  aggregator.apply(usageEvent({ type: "tool.finished", messageID: undefined, tool: "skill", skill: "deslop" }));
+  aggregator.apply(usageEvent({ type: "tool.finished", messageID: undefined, tool: "skill", skill: "humanizer" }));
+  const snap = aggregator.snapshot(projectA, "ses_ce7aAAAA-full", 1000);
+  assert.deepEqual(snap.skills, { deslop: 2, humanizer: 1 });
+  assert.equal(snap.tools.skill, 3); // a skill call is a tool call too
+});
+
+test("session aggregator keeps the parent session and the agent name", () => {
+  const aggregator = createSessionAggregator();
+  aggregator.apply(usageEvent({ parentSessionID: "ses_parent", agentName: "general" }));
+  const snap = aggregator.snapshot(projectA, "ses_ce7aAAAA-full", 1000);
+  assert.equal(snap.parentSessionID, "ses_parent");
+  assert.equal(snap.agentName, "general");
+});
+
+test("session aggregator learns the session identity that arrives later", () => {
+  const aggregator = createSessionAggregator();
+  aggregator.apply(usageEvent({ type: "tool.finished", messageID: undefined, tool: "read" }));
+  aggregator.apply(usageEvent({ type: "session.meta", parentSessionID: "ses_parent", agentName: "general" }));
+  const snap = aggregator.snapshot(projectA, "ses_ce7aAAAA-full", 1000);
+  assert.equal(snap.parentSessionID, "ses_parent");
+  assert.equal(snap.agentName, "general");
+});

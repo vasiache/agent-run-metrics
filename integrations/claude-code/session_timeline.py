@@ -139,10 +139,10 @@ def main():
     ap.add_argument("--list", action="store_true", help="list recent sessions")
     ap.add_argument("--session", help="session id (default: most recently modified)")
     ap.add_argument("--out", default="run", help="output file prefix")
-    ap.add_argument("--push-gateway", help="PushGateway URL, pushes the session summary")
+    ap.add_argument("--metrics-endpoint", help="metrics endpoint URL, pushes the session summary")
     ap.add_argument("--token", help="bearer token (or AGENT_METRICS_TOKEN env)")
     ap.add_argument("--label", action="append", default=[],
-                    help="PushGateway label: key=value")
+                    help="metrics label: key=value")
     ap.add_argument("--runtime", default="claude-code", help="runtime label")
     a = ap.parse_args()
 
@@ -171,9 +171,9 @@ def main():
     res = summarize(ev)
     subagents = load_subagents(path)
 
-    if a.push_gateway:
+    if a.metrics_endpoint:
         try:
-            push_summary(res, sid, a.push_gateway, label=a.label, runtime=a.runtime,
+            push_summary(res, sid, a.metrics_endpoint, label=a.label, runtime=a.runtime,
                          token=a.token or os.environ.get("AGENT_METRICS_TOKEN"))
         except OSError as e:
             # keep the report files even when the push endpoint is unreachable

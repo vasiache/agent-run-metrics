@@ -5,6 +5,10 @@ run.md
 run.timeline.csv
 .claude/
 
+# Собираемая раскладка плагина (npm run pack); бандлы dist/ остаются в git.
+dist/plugin/
+
 # Скрытые файлы/папки вне git.
 .*
 !.gitignore
+!.github/

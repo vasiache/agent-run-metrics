@@ -101,3 +101,40 @@ test("prometheus omits empty edit permission and duration families", () => {
   assert.equal((text.match(/# TYPE agent_tool_duration_seconds_total/g) || []).length, 0);
   assert.equal((text.match(/# TYPE agent_tool_calls_total/g) || []).length, 0);
 });
+
+test("prometheus counts skill calls by name", () => {
+  const text = renderPrometheus({
+    labels,
+    tokens: {},
+    tools: { skill: 2 },
+    skills: { deslop: 2, humanizer: 1 },
+  });
+
+  assert.match(text, /# TYPE agent_skill_calls_total counter\n/);
+  assert.match(text, /agent_skill_calls_total\{[^}]*skill="deslop"\} 2\n/);
+  assert.match(text, /agent_skill_calls_total\{[^}]*skill="humanizer"\} 1\n/);
+});
+
+test("prometheus reports a subagent session in the subagent family", () => {
+  const text = renderPrometheus({
+    labels: { ...labels, parent_session: "ses_parent" },
+    tokens: { input: 100 },
+    tools: {},
+    subagent: { agent: "general" },
+  });
+
+  assert.match(text, /# TYPE agent_subagent_tokens_total counter\n/);
+  assert.match(text, /agent_subagent_tokens_total\{[^}]*agent="general",kind="input"\} 100\n/);
+  assert.equal((text.match(/# TYPE agent_tokens_total/g) || []).length, 0);
+});
+
+test("prometheus keeps a main session in the tokens family", () => {
+  const text = renderPrometheus({
+    labels: { ...labels, parent_session: "ses_main" },
+    tokens: { input: 100 },
+    tools: {},
+  });
+
+  assert.match(text, /agent_tokens_total\{[^}]*kind="input"\} 100\n/);
+  assert.equal((text.match(/# TYPE agent_subagent_tokens_total/g) || []).length, 0);
+});

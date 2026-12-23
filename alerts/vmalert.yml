@@ -7,7 +7,7 @@ groups:
     interval: 1m
     rules:
       - alert: AgentTokenBurst
-        expr: sum by (instance, user) (increase(agent_tokens_total[30m])) > 5000000
+        expr: sum by (instance, user) (increase({__name__=~"agent_tokens_total|agent_subagent_tokens_total"}[30m])) > 5000000
         for: 5m
         labels:
           severity: warning

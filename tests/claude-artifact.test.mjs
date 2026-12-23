@@ -37,8 +37,8 @@ async function runHook({ gateway, token, tokenFile, sessionID, transcript, extra
     if (value === undefined) delete env[key];
     else env[key] = value;
   }
-  if (gateway) env.AGENT_METRICS_PUSHGATEWAY = `http://127.0.0.1:${port}`;
-  else delete env.AGENT_METRICS_PUSHGATEWAY;
+  if (gateway) env.AGENT_METRICS_ENDPOINTS = `http://127.0.0.1:${port}`;
+  else delete env.AGENT_METRICS_ENDPOINTS;
   try {
     const code = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [copy], {
@@ -154,7 +154,7 @@ test("claude artifact hook posts full session label and bearer to the gateway", 
         stdio: ["pipe", "ignore", "inherit"],
         env: {
           ...process.env,
-          AGENT_METRICS_PUSHGATEWAY: `http://127.0.0.1:${port}`,
+          AGENT_METRICS_ENDPOINTS: `http://127.0.0.1:${port}`,
           AGENT_METRICS_TOKEN: "hook-token",
           AGENT_METRICS_SESSION: "ses_ce7aAAAA-and-more",
           AGENT_METRICS_DEBUG: "1",

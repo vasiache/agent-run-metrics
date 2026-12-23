@@ -2,14 +2,10 @@
 #
 #   docker compose up -d
 #   Grafana:  http://localhost:3000  (dashboard "Agent run cost", preloaded)
-#   Push:     http://localhost:9091  (use as AGENT_METRICS_PUSHGATEWAY)
+#   Push:     http://localhost:9091/api/v1/import/prometheus  (use as AGENT_METRICS_ENDPOINTS)
 #   VM API:   http://localhost:8428
 #
 services:
-  pushgateway:
-    image: prom/pushgateway:latest
-    ports: ["127.0.0.1:9091:9091"]
-
   victoria-metrics:
     image: victoriametrics/victoria-metrics:latest
     command: ["-storageDataPath=/data", "-retentionPeriod=1y"]
@@ -21,8 +17,9 @@ services:
     command:
       - -promscrape.config=/etc/vmagent/vmagent.yml
       - -remoteWrite.url=http://victoria-metrics:8428/api/v1/write
+    ports: ["127.0.0.1:9091:8428"]
     volumes: [./vmagent.yml:/etc/vmagent/vmagent.yml:ro]
-    depends_on: [pushgateway, victoria-metrics]
+    depends_on: [victoria-metrics]
 
   grafana:
     image: grafana/grafana:latest
