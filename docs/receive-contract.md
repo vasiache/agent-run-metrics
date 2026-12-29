@@ -23,8 +23,8 @@ plain `POST`, and a receiver that answers 2xx to it is compatible.
 
 ## What the receiving side must provide
 
-A plain Prometheus push receiver works as-is. Anything that accepts the
-Pushgateway-compatible import path — vmagent
+A plain Prometheus push receiver works as-is. Anything that ingests the
+Prometheus text exposition format on a plain `POST` — vmagent
 (`/api/v1/import/prometheus`), VictoriaMetrics single-node, or a proxy in
 front of them — fits without changes when the plugin's endpoint points at
 it.
