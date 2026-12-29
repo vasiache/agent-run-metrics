@@ -238,6 +238,64 @@ function buildMetricsPushUrl({ endpoint, job, instance, labels = {} }) {
   const suffix = Object.entries(labels).map(([key, value]) => `/${encodeURIComponent(key)}/${encodeURIComponent(value)}`).join("");
   return `${base.replace(/\/+$/, "")}/metrics/job/${encodeURIComponent(job)}/instance/${encodeURIComponent(instance || os.hostname())}${suffix}`;
 }
+var MAX_SERIES_PER_BODY = 1e3;
+var MAX_BODY_BYTES = 1e6;
+var ALWAYS_KEEP_SAMPLE = /^agent_(context_max_tokens|run_duration_seconds|session_[a-z_]+)\{/;
+function capBody(body) {
+  const groups = [];
+  let current = null;
+  for (const line of body.split("\n")) {
+    if (!line) continue;
+    if (line.startsWith("# ")) {
+      current = { header: line, samples: [] };
+      groups.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { header: null, samples: [] };
+      groups.push(current);
+    }
+    current.samples.push(line);
+  }
+  const total = groups.reduce((sum, g) => sum + g.samples.length, 0);
+  if (total <= MAX_SERIES_PER_BODY && body.length <= MAX_BODY_BYTES) {
+    return { body, truncated: false, kept: total };
+  }
+  const budget = { series: MAX_SERIES_PER_BODY, bytes: MAX_BODY_BYTES };
+  const kept = groups.map(() => []);
+  const charge = (groupIndex, sample) => {
+    const group = groups[groupIndex];
+    if (kept[groupIndex].length === 0 && group.header) {
+      budget.bytes -= group.header.length + 1;
+    }
+    kept[groupIndex].push(sample);
+    budget.series -= 1;
+    budget.bytes -= sample.length + 1;
+  };
+  for (let gi = 0; gi < groups.length; gi++) {
+    for (const sample of groups[gi].samples) {
+      if (ALWAYS_KEEP_SAMPLE.test(sample)) charge(gi, sample);
+    }
+  }
+  for (let gi = 0; gi < groups.length; gi++) {
+    for (const sample of groups[gi].samples) {
+      if (kept[gi].includes(sample)) continue;
+      if (budget.series <= 0 || budget.bytes < sample.length + 1) continue;
+      charge(gi, sample);
+    }
+  }
+  const lines = [];
+  let emitted = 0;
+  for (let gi = 0; gi < groups.length; gi++) {
+    if (!kept[gi].length) continue;
+    if (groups[gi].header) lines.push(groups[gi].header);
+    for (const sample of kept[gi]) {
+      lines.push(sample);
+      emitted += 1;
+    }
+  }
+  return { body: lines.join("\n") + "\n", truncated: true, kept: emitted };
+}
 function createMetricsPushClient({
   config,
   tokenProvider = async () => null,
@@ -263,12 +321,16 @@ function createMetricsPushClient({
           debug("push skipped because endpoint configuration is invalid");
           return false;
         }
+        const capped = capBody(body);
+        if (capped.truncated) {
+          debug(`body truncated: kept ${capped.kept} of ${body.split("\n").filter((l) => l && !l.startsWith("#")).length} series, ${capped.body.length} of ${body.length} bytes`);
+        }
         const headers = { "Content-Type": "text/plain" };
         if (token) headers.Authorization = `Bearer ${token}`;
         const response = await fetchImpl(url, {
           method: "POST",
           headers,
-          body,
+          body: capped.body,
           signal: AbortSignal.timeout(timeoutMs)
         });
         if (!response.ok) {
@@ -535,6 +597,10 @@ function renderPrometheus({
 
 // integrations/common/event-metrics.mjs
 var THROTTLE_MS = 15e3;
+var MAX_PUSHES_PER_MINUTE = 60;
+var FAILURE_PAUSE_BASE_MS = 1e3;
+var MAX_FAILURE_PAUSE_MS = 6e4;
+var FINAL_RETRY_PAUSE_MS = 1e3;
 var defaultScheduler = {
   setTimeout(fn, ms) {
     const handle = setTimeout(fn, ms);
@@ -556,6 +622,31 @@ function createEventMetrics({
   const sessions = /* @__PURE__ */ new Map();
   const inFlight = /* @__PURE__ */ new Set();
   let disposed = false;
+  const startWindow = [];
+  let consecutiveFailures = 0;
+  let nextAdmitAt = 0;
+  function failurePauseMs() {
+    if (consecutiveFailures < 2) return 0;
+    return Math.min(FAILURE_PAUSE_BASE_MS * 2 ** (consecutiveFailures - 2), MAX_FAILURE_PAUSE_MS);
+  }
+  function admit(now, { final = false } = {}) {
+    while (startWindow.length && startWindow[0] <= now - 6e4) startWindow.shift();
+    if (!final) {
+      if (startWindow.length >= MAX_PUSHES_PER_MINUTE) return false;
+      if (now < nextAdmitAt) return false;
+    }
+    startWindow.push(now);
+    return true;
+  }
+  function recordOutcome(delivered, now) {
+    if (delivered) {
+      consecutiveFailures = 0;
+      nextAdmitAt = 0;
+      return;
+    }
+    consecutiveFailures += 1;
+    nextAdmitAt = now + failurePauseMs();
+  }
   function stateFor(event) {
     const key = sessionKey(event.project.key, event.sessionID);
     let state = sessions.get(key);
@@ -597,7 +688,8 @@ function createEventMetrics({
     return aggregator.revision(state.key);
   }
   async function push(state, { final = false } = {}) {
-    if (state.active || disposed && !final) return;
+    if (state.active || disposed && !final) return false;
+    if (!admit(clock.now(), { final })) return false;
     state.active = true;
     const renderedRevision = currentRevision(state);
     state.renderedRevision = renderedRevision;
@@ -626,8 +718,11 @@ function createEventMetrics({
           subagent: snapshot.parentSessionID ? { agent: snapshot.agentName || "unknown" } : void 0
         });
         const delivered = await client.push({ labels, body });
+        recordOutcome(delivered, clock.now());
         if (delivered) state.deliveredRevision = renderedRevision;
+        return delivered;
       }
+      return false;
     })();
     const tracked = delivery.finally(() => {
       state.active = false;
@@ -638,6 +733,7 @@ function createEventMetrics({
     });
     inFlight.add(tracked);
     await tracked;
+    return delivery;
   }
   function scheduleTimer(state, wait) {
     if (state.timer) return;
@@ -677,6 +773,7 @@ function createEventMetrics({
   }
   async function dispose() {
     disposed = true;
+    const failedFinals = /* @__PURE__ */ new Set();
     for (let safety = 0; safety < 10; safety++) {
       for (const state of sessions.values()) {
         if (state.timer) {
@@ -689,11 +786,19 @@ function createEventMetrics({
       );
       const finals = dirty.map((state) => {
         state.deliveredRevision = aggregator.revision(state.key);
-        return push(state, { final: true });
+        return push(state, { final: true }).then((delivered) => {
+          if (!delivered) failedFinals.add(state);
+          else failedFinals.delete(state);
+        });
       });
       const pending = [...inFlight];
       if (!finals.length && !pending.length) break;
       await Promise.allSettled([...finals, ...pending]);
+    }
+    if (failedFinals.size) {
+      await new Promise((resolve) => scheduler.setTimeout(resolve, FINAL_RETRY_PAUSE_MS));
+      const retries = [...failedFinals].map((state) => push(state, { final: true }));
+      await Promise.allSettled(retries);
     }
   }
   return { handle, flush, dispose };

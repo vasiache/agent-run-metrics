@@ -120,6 +120,64 @@ function buildMetricsPushUrl({ endpoint, job, instance, labels = {} }) {
   const suffix = Object.entries(labels).map(([key, value]) => `/${encodeURIComponent(key)}/${encodeURIComponent(value)}`).join("");
   return `${base.replace(/\/+$/, "")}/metrics/job/${encodeURIComponent(job)}/instance/${encodeURIComponent(instance || os.hostname())}${suffix}`;
 }
+var MAX_SERIES_PER_BODY = 1e3;
+var MAX_BODY_BYTES = 1e6;
+var ALWAYS_KEEP_SAMPLE = /^agent_(context_max_tokens|run_duration_seconds|session_[a-z_]+)\{/;
+function capBody(body) {
+  const groups = [];
+  let current = null;
+  for (const line of body.split("\n")) {
+    if (!line) continue;
+    if (line.startsWith("# ")) {
+      current = { header: line, samples: [] };
+      groups.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { header: null, samples: [] };
+      groups.push(current);
+    }
+    current.samples.push(line);
+  }
+  const total = groups.reduce((sum, g) => sum + g.samples.length, 0);
+  if (total <= MAX_SERIES_PER_BODY && body.length <= MAX_BODY_BYTES) {
+    return { body, truncated: false, kept: total };
+  }
+  const budget = { series: MAX_SERIES_PER_BODY, bytes: MAX_BODY_BYTES };
+  const kept = groups.map(() => []);
+  const charge = (groupIndex, sample) => {
+    const group = groups[groupIndex];
+    if (kept[groupIndex].length === 0 && group.header) {
+      budget.bytes -= group.header.length + 1;
+    }
+    kept[groupIndex].push(sample);
+    budget.series -= 1;
+    budget.bytes -= sample.length + 1;
+  };
+  for (let gi = 0; gi < groups.length; gi++) {
+    for (const sample of groups[gi].samples) {
+      if (ALWAYS_KEEP_SAMPLE.test(sample)) charge(gi, sample);
+    }
+  }
+  for (let gi = 0; gi < groups.length; gi++) {
+    for (const sample of groups[gi].samples) {
+      if (kept[gi].includes(sample)) continue;
+      if (budget.series <= 0 || budget.bytes < sample.length + 1) continue;
+      charge(gi, sample);
+    }
+  }
+  const lines = [];
+  let emitted = 0;
+  for (let gi = 0; gi < groups.length; gi++) {
+    if (!kept[gi].length) continue;
+    if (groups[gi].header) lines.push(groups[gi].header);
+    for (const sample of kept[gi]) {
+      lines.push(sample);
+      emitted += 1;
+    }
+  }
+  return { body: lines.join("\n") + "\n", truncated: true, kept: emitted };
+}
 function createMetricsPushClient({
   config,
   tokenProvider: tokenProvider2 = async () => null,
@@ -145,12 +203,16 @@ function createMetricsPushClient({
           debug("push skipped because endpoint configuration is invalid");
           return false;
         }
+        const capped = capBody(body);
+        if (capped.truncated) {
+          debug(`body truncated: kept ${capped.kept} of ${body.split("\n").filter((l) => l && !l.startsWith("#")).length} series, ${capped.body.length} of ${body.length} bytes`);
+        }
         const headers = { "Content-Type": "text/plain" };
         if (token) headers.Authorization = `Bearer ${token}`;
         const response = await fetchImpl(url, {
           method: "POST",
           headers,
-          body,
+          body: capped.body,
           signal: AbortSignal.timeout(timeoutMs)
         });
         if (!response.ok) {
@@ -666,10 +728,24 @@ async function throttled(sessionId) {
   }
   if (Date.now() - last < PUSH_THROTTLE_MS) return true;
   try {
-    await writeFile(f, "");
-  } catch {
+    await writeFile(f, "", { flag: "wx" });
+    return false;
+  } catch (error) {
+    if (error?.code !== "EEXIST") return false;
+    try {
+      last = (await stat(f)).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (Date.now() - last < PUSH_THROTTLE_MS) return true;
+    try {
+      await unlink(f);
+      await writeFile(f, "", { flag: "wx" });
+      return false;
+    } catch {
+      return true;
+    }
   }
-  return false;
 }
 async function hookInput() {
   if (process.stdin.isTTY) return {};
@@ -727,5 +803,7 @@ export {
   aggregateSubagents,
   labelsFor,
   main,
-  render
+  render,
+  throttleFile,
+  throttled
 };

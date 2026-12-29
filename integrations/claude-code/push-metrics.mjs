@@ -400,13 +400,34 @@ function throttleFile(sessionId) {
   return path.join(os.tmpdir(), `agent-metrics-claude-${sessionId || "anon"}`);
 }
 
+// PostToolUse rate gate, shared by every hook process of a session through a
+// stamp file in the temp directory. The claim is exclusive: writeFile with
+// the "wx" flag creates the stamp atomically, so of any number of hook
+// processes racing on a fresh window exactly one delivers; the losers see
+// EEXIST, re-check freshness, and wait. A stamp left by an older window is
+// reclaimed by removing it first; the removal plus the exclusive re-create
+// keeps even that path to a single winner.
 async function throttled(sessionId) {
   const f = throttleFile(sessionId);
   let last = 0;
   try { last = (await stat(f)).mtimeMs; } catch { /* first push */ }
   if (Date.now() - last < PUSH_THROTTLE_MS) return true;
-  try { await writeFile(f, ""); } catch { /* state file best-effort */ }
-  return false;
+  try {
+    await writeFile(f, "", { flag: "wx" });
+    return false;
+  } catch (error) {
+    if (error?.code !== "EEXIST") return false; // state file best-effort
+    try { last = (await stat(f)).mtimeMs; } catch { return false; }
+    if (Date.now() - last < PUSH_THROTTLE_MS) return true;
+    try {
+      await unlink(f);
+      await writeFile(f, "", { flag: "wx" });
+      return false;
+    } catch {
+      // lost the reclaim race to a process that just claimed the window
+      return true;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +476,6 @@ async function main() {
     try { await unlink(throttleFile(input.session_id)); } catch { /* best-effort */ }
 }
 
-export { aggregate, aggregateSubagents, render, labelsFor, main };
+export { aggregate, aggregateSubagents, render, labelsFor, throttled, throttleFile, main };
 
 if (isDirectRun) main().catch(() => process.exit(0)); // monitoring must never break the agent

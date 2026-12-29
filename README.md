@@ -250,7 +250,21 @@ takes `project` from the basename of the working directory; Claude Code takes
 it from the slug in the transcript path and omits the label when the slug
 cannot be decoded. Delivery is serialized per session: one active request,
 one trailing request with the newest totals, a 15-second throttle, and an
-idle flush that never stacks a second concurrent request. Claude Code
+idle flush that never stacks a second concurrent request. On top of the
+per-session throttle a process-wide guard bounds the request rate no matter
+how many sessions or trailing requests queue up: a sliding minute caps push
+starts at 60 per process, and a series of consecutive failed pushes opens an
+escalating pause (1 s doubling up to 60 s, reset by any success). Skipped
+pushes are deferred, not dropped — the next event, idle flush, or dispose
+retries them. The final push on dispose is retried exactly once after a
+one-second pause. Every push body is capped client-side at 1000 series /
+1 MB: an extreme session (thousands of distinct tool or skill names) is
+truncated deterministically — summary gauges always survive, sample series
+keep their order until the budget runs out, and a `debug` line reports the
+cut. In Claude Code the per-session throttle runs through a stamp file in
+the system temp directory that is claimed atomically, so any number of
+concurrent hook processes on one session yield exactly one delivery per
+window. Claude Code
 subagent series carry the parent session's `session` label; OpenCode subagent
 series keep their own session id and name the owner in `parent_session`.
 Session groups expire from the dashboard's "Active sessions" panel 5 minutes
@@ -294,6 +308,9 @@ side, so the totals are inflated by the leftover values.
   the usage snapshots and completed-tool events this project needs.
 - DeepSeekCode, KiloCode, QwenCode — not started; the adapter contract and
   contract suites are in [docs/adapter-template.md](docs/adapter-template.md).
+- Receiving the pushes: what an endpoint must accept, and what a
+  multi-tenant front component must enforce, is in
+  [docs/receive-contract.md](docs/receive-contract.md).
 - Artifacts are built with esbuild (`npm run build`); `npm run
   check:artifacts` verifies regeneration produces no diff.
 

@@ -2,13 +2,24 @@
 // request per session, exactly one trailing request when the rendered
 // revision went stale, a 15s throttle with a single trailing timer, and an
 // idle flush that bypasses the throttle only for dirty sessions. dispose()
-// quiesces: timers cancelled, every dirty session gets one final attempt,
-// and no timer or network work survives an awaited dispose.
+// quiesces: timers cancelled, every dirty session gets one final attempt
+// (failed finals get exactly one bounded retry), and no timer or network
+// work survives an awaited dispose.
+//
+// Process-wide circuit breaker: a sliding window caps the number of push
+// starts per minute no matter how many sessions or trailing requests queue
+// up, and a series of consecutive failures opens an escalating pause before
+// the next start. Skipped pushes are deferred, not dropped: the data stays
+// dirty and the next event, idle flush, or dispose retries it.
 
 import { sessionKey } from "./session-aggregator.mjs";
 import { renderPrometheus } from "./prometheus.mjs";
 
 const THROTTLE_MS = 15000;
+const MAX_PUSHES_PER_MINUTE = 60;
+const FAILURE_PAUSE_BASE_MS = 1000;
+const MAX_FAILURE_PAUSE_MS = 60000;
+const FINAL_RETRY_PAUSE_MS = 1000;
 
 const defaultScheduler = {
   setTimeout(fn, ms) {
@@ -32,6 +43,36 @@ export function createEventMetrics({
   const sessions = new Map(); // sessionKey -> { project, sessionID, projectLabel, active, renderedRevision, deliveredRevision, lastPushAt, timer }
   const inFlight = new Set();
   let disposed = false;
+
+  // circuit breaker state, process-wide
+  const startWindow = []; // push start times inside the sliding minute
+  let consecutiveFailures = 0;
+  let nextAdmitAt = 0;
+
+  function failurePauseMs() {
+    if (consecutiveFailures < 2) return 0;
+    return Math.min(FAILURE_PAUSE_BASE_MS * 2 ** (consecutiveFailures - 2), MAX_FAILURE_PAUSE_MS);
+  }
+
+  function admit(now, { final = false } = {}) {
+    while (startWindow.length && startWindow[0] <= now - 60_000) startWindow.shift();
+    if (!final) {
+      if (startWindow.length >= MAX_PUSHES_PER_MINUTE) return false;
+      if (now < nextAdmitAt) return false;
+    }
+    startWindow.push(now);
+    return true;
+  }
+
+  function recordOutcome(delivered, now) {
+    if (delivered) {
+      consecutiveFailures = 0;
+      nextAdmitAt = 0;
+      return;
+    }
+    consecutiveFailures += 1;
+    nextAdmitAt = now + failurePauseMs();
+  }
 
   function stateFor(event) {
     const key = sessionKey(event.project.key, event.sessionID);
@@ -80,7 +121,8 @@ export function createEventMetrics({
   }
 
   async function push(state, { final = false } = {}) {
-    if (state.active || (disposed && !final)) return;
+    if (state.active || (disposed && !final)) return false;
+    if (!admit(clock.now(), { final })) return false; // deferred, stays dirty
     state.active = true; // synchronous guard, set before any await
     const renderedRevision = currentRevision(state);
     state.renderedRevision = renderedRevision;
@@ -111,8 +153,11 @@ export function createEventMetrics({
             : undefined,
         });
         const delivered = await client.push({ labels, body });
+        recordOutcome(delivered, clock.now());
         if (delivered) state.deliveredRevision = renderedRevision;
+        return delivered;
       }
+      return false;
     })();
     const tracked = delivery.finally(() => {
       state.active = false;
@@ -124,6 +169,7 @@ export function createEventMetrics({
     });
     inFlight.add(tracked);
     await tracked;
+    return delivery;
   }
 
   function scheduleTimer(state, wait) {
@@ -167,6 +213,7 @@ export function createEventMetrics({
 
   async function dispose() {
     disposed = true;
+    const failedFinals = new Set();
     for (let safety = 0; safety < 10; safety++) {
       for (const state of sessions.values()) {
         if (state.timer) {
@@ -178,13 +225,22 @@ export function createEventMetrics({
         (state) => !state.active && currentRevision(state) > state.deliveredRevision,
       );
       const finals = dirty.map((state) => {
-        // one failed final attempt is not retried
+        // one failed final attempt is retried exactly once, below
         state.deliveredRevision = aggregator.revision(state.key);
-        return push(state, { final: true });
+        return push(state, { final: true }).then((delivered) => {
+          if (!delivered) failedFinals.add(state);
+          else failedFinals.delete(state);
+        });
       });
       const pending = [...inFlight];
       if (!finals.length && !pending.length) break;
       await Promise.allSettled([...finals, ...pending]);
+    }
+    if (failedFinals.size) {
+      // one bounded retry after a short pause; never more
+      await new Promise((resolve) => scheduler.setTimeout(resolve, FINAL_RETRY_PAUSE_MS));
+      const retries = [...failedFinals].map((state) => push(state, { final: true }));
+      await Promise.allSettled(retries);
     }
   }
 

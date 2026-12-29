@@ -5,7 +5,7 @@ import os from "node:os";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { aggregate, aggregateSubagents, render, labelsFor } from "../integrations/claude-code/push-metrics.mjs";
+import { aggregate, aggregateSubagents, render, labelsFor, throttled, throttleFile } from "../integrations/claude-code/push-metrics.mjs";
 import { MetricsConfigurationError } from "../integrations/common/config.mjs";
 
 const FIXTURE = path.resolve("integrations/claude-code/fixtures/sample-transcript.jsonl");
@@ -191,4 +191,32 @@ test("claude code rejects a custom decision label", () => {
     () => labelsFor("ses_A-full", `/home/${user}/proj/.claude/projects/-home-${user}-proj/x.jsonl`, { decision: "evil" }),
     MetricsConfigurationError,
   );
+});
+
+test("claude code throttle admits exactly one concurrent claim", async () => {
+  const { unlink, utimes } = await import("node:fs/promises");
+  const sid = `ses_throttle-${process.pid}-${Date.now()}`;
+  const file = throttleFile(sid);
+  try {
+    // five hooks starting together on a fresh session: the file claim is
+    // exclusive, so exactly one of them delivers within the window
+    const claims = await Promise.all(Array.from({ length: 5 }, () => throttled(sid)));
+    assert.equal(claims.filter((throttled) => throttled === false).length, 1);
+    assert.equal(await throttled(sid), true); // inside the window: everyone waits
+
+    // the claim ages out: the next hook delivers again
+    const stale = new Date(Date.now() - 16_000);
+    await utimes(file, stale, stale);
+    assert.equal(await throttled(sid), false);
+
+    // a stale file reclaimed by concurrent hooks still yields one winner
+    await utimes(file, stale, stale);
+    const reclaim = await Promise.all(Array.from({ length: 5 }, () => throttled(sid)));
+    assert.ok(
+      reclaim.filter((throttled) => throttled === false).length <= 1,
+      `expected at most one winner on a stale reclaim, got ${reclaim.filter((t) => t === false).length}`,
+    );
+  } finally {
+    await unlink(file).catch(() => {});
+  }
 });

@@ -279,22 +279,128 @@ test("event metrics dispose delivers final state and quiesces", async () => {
   assert.equal(client.calls.length, finalCalls); // disposed: no new network work
 });
 
-test("event metrics dispose makes one failed final attempt", async () => {
-  const client = failingClient([false, false]);
+test("event metrics dispose retries a failed final exactly once", async () => {
+  const client = failingClient([false, false, false]);
+  const scheduler = fakeScheduler();
   const metrics = createEventMetrics({
     config,
     client,
     aggregator: createSessionAggregator(),
     clock: { now: () => 0 },
-    scheduler: fakeScheduler(),
+    scheduler,
   });
 
   metrics.handle(usage("ses_A-full", "m1", 100));
   await settle();
   assert.equal(client.calls.length, 1);
 
-  await metrics.dispose();
-  assert.equal(client.calls.length, 2); // exactly one final attempt
+  const disposal = metrics.dispose();
+  await settle();
+  assert.equal(client.calls.length, 2); // first final attempt failed
+  scheduler.fireAll(); // release the retry pause
+  await settle();
+  await disposal;
+  assert.equal(client.calls.length, 3); // exactly one bounded retry
+  assert.equal(scheduler.pending, 0); // quiesced: no timer survives dispose
+  assert.match(client.calls[2].body, /kind="input"\} 100/); // same totals, resent
+});
+
+test("event metrics caps pushes per minute per process", async () => {
+  const client = deferredClient();
+  let time = 0;
+  const metrics = createEventMetrics({
+    config,
+    client,
+    aggregator: createSessionAggregator(),
+    clock: { now: () => time },
+    scheduler: fakeScheduler(),
+  });
+
+  // 100 independent sessions: every first delivery is unthrottled, but the
+  // process-wide cap stops the request storm
+  for (let i = 0; i < 100; i++) {
+    metrics.handle(usage(`ses_cap-${String(i).padStart(3, "0")}-full`, "m1", 100));
+  }
+  await settle();
+  assert.ok(client.calls.length <= 60, `expected at most 60 requests in the window, got ${client.calls.length}`);
+  assert.ok(client.calls.length >= 60, `expected the cap to admit 60, got ${client.calls.length}`);
+
+  // the window slides: after it drains, delivery resumes
+  time = 61_000;
+  metrics.handle(usage("ses_cap-after-full", "m1", 100));
+  await settle();
+  assert.equal(client.calls.length, 61);
+});
+
+test("event metrics backs off with an escalating pause after consecutive failures", async () => {
+  const client = failingClient(Array.from({ length: 10 }, () => false));
+  let time = 0;
+  const metrics = createEventMetrics({
+    config,
+    client,
+    aggregator: createSessionAggregator(),
+    clock: { now: () => time },
+    scheduler: fakeScheduler(),
+  });
+
+  metrics.handle(usage("ses_A-full", "m1", 100));
+  await settle();
+  assert.equal(client.calls.length, 1); // first failure: no pause yet
+
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 2); // second failure: pause begins
+
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 2); // third attempt is paused out
+
+  time += 1000; // first pause elapsed
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 3); // admitted, fails again: pause doubles
+
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 3); // paused out again
+  time += 1000;
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 3); // 2s pause needs more time
+
+  time += 1000; // 2s elapsed since the third attempt
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 4);
+});
+
+test("event metrics resets the backoff after a successful delivery", async () => {
+  const client = failingClient([false, false, true]);
+  let time = 0;
+  const metrics = createEventMetrics({
+    config,
+    client,
+    aggregator: createSessionAggregator(),
+    clock: { now: () => time },
+    scheduler: fakeScheduler(),
+  });
+
+  metrics.handle(usage("ses_A-full", "m1", 100));
+  await settle();
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 2); // two failures in a row: paused
+
+  time += 1000;
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 3); // success: backoff resets
+
+  metrics.handle(usage("ses_A-full", "m2", 10)); // dirty again
+  time += 15_000; // past the throttle
+  await metrics.flush({ project, sessionID: "ses_A-full" });
+  await settle();
+  assert.equal(client.calls.length, 4); // no pause after the reset
 });
 
 test("event metrics resumes delivery after aggregator eviction resets revisions", async () => {
