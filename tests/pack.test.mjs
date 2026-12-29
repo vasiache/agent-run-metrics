@@ -31,6 +31,7 @@ const GOLDEN_PATHS = [
   "docs/adapter-template.md",
   "docs/metric-cardinality-reduction.md",
   "docs/metrics.md",
+  "docs/receive-contract.md",
   "opencode/plugin.js",
   "package.json",
 ];

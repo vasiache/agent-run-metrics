@@ -38,10 +38,9 @@ await cp(path.join(root, "README.md"), path.join(packRoot, "README.md"));
 for (const dir of ["alerts", "dashboards"]) {
   await cp(path.join(root, dir), path.join(packRoot, dir), { recursive: true });
 }
-// docs: explicit allowlist — the packaged layout is pinned at 15 paths
-// (tests/pack.test.mjs golden list); repo-only documents (e.g.
-// docs/receive-contract.md) stay out of the distribution.
-for (const f of ["adapter-template.md", "metric-cardinality-reduction.md", "metrics.md"]) {
+// docs: explicit allowlist — the packaged layout is pinned at 16 paths
+// (tests/pack.test.mjs golden list).
+for (const f of ["adapter-template.md", "metric-cardinality-reduction.md", "metrics.md", "receive-contract.md"]) {
   await cp(path.join(root, "docs", f), path.join(packRoot, "docs", f));
 }
 await mkdir(path.join(packRoot, "claude-code"), { recursive: true });
